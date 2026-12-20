@@ -202,6 +202,26 @@ bridge parses:
 - `janusToken`: bearer token attached to every Janus message.
 - `iceServers`: a **JSON string** (parse it) of STUN/TURN servers.
 
+`errorEnum` is the provider's reason when it does not offer a stream. The
+bridge does not read it (backlog E115). The values below are **not captured on
+this account**: they are the parent integration's reading of the web client's
+`VideoSourceError` definitions, and the provider may add codes. `0` or a
+missing value means no error was stated.
+
+| `errorEnum` | Meaning |
+| --- | --- |
+| 1 | device not found |
+| 2 | device not connected |
+| 3 | live stream connection failed |
+| 4 | stream disconnected |
+| 5 | live stream timeout |
+| 6 | no permissions |
+| 14 | stream not available |
+| 17 | WebRTC ICE negotiation failed |
+| 19 | autoplay failed (a browser condition) |
+| 20 | STUN reconnection failed |
+| 24 | data usage critical |
+
 **There is no `supportsAudio` and no `audioUpStreamUrl` attribute in this
 response at all**: neither key is present for either camera. Any reasoning
 that treats a `supportsAudio=false` here as evidence about audio is reasoning

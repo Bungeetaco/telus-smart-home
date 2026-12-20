@@ -847,6 +847,9 @@ and evidence. Grouped by whether anything can actually be done about them.
 - **E112** (open, reference) - what the parent integration has that this fork
   does not: nothing that applies as a patch and nothing that breaks the pinned
   library; four hand-portable ideas, the websocket pre-rotation first.
+- **E115** (open) - the bridge never reads `errorEnum`, the provider's own
+  reason for not offering a stream; the code table is known, what this account
+  sends during an outage is not.
 - **E113** (open, dated) - Home Assistant rules the integration is behind on.
   Earliest deadline is 2027.11 (climate temperature attributes, the entity-id
   hook); `hassfest` reports the integration valid.
@@ -1416,6 +1419,17 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   still sends 0.5.13's exact identity request, which is the evidence that the
   service has not moved away from what the pinned library speaks (E112).
 
+  **There is no newer library to move to, under any name.** The parent's
+  current maintainer did publish a standalone continuation for a few months
+  (a separate repository, versions 2026.3.30 to 2026.7.6), but it was
+  installable from git only, never uploaded to PyPI, and its README now says
+  development moved into the integration. It is also not this fork's library:
+  it continues the 0.6.0-beta rewrite, whose entry point is an `AlarmBridge`
+  with `controllers/` and `models/`, where this fork is written against
+  0.5.13's `devices/`, `extensions` and `websockets` modules. Adopting it would
+  be the rewrite onto the parent's architecture that E112 rules out, not a
+  version bump.
+
   No action is required, and pinning is why: `manifest.json` pins an exact
   version, Renovate never auto-merges it, and CI imports all three monkeypatches
   and asserts the private instance attributes the replaced `async_login` depends
@@ -1427,7 +1441,8 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   ordinary edits and delete the guard machinery with them.
 
 - **E112 (open, reference) What the parent integration has that this fork does
-  not.** Surveyed at the parent's release v2026.12.16. This fork's shared files
+  not.** Surveyed at the parent's release v2026.12.16 and again at its
+  pre-release v2026.12.20b0. This fork's shared files
   correspond to the parent's v3.0.13 layout (`base_device.py`, `controller.py`,
   PyPI library); everything the parent has done since is a different codebase
   (a v4 rewrite, then a vendored library), so **no parent commit applies as a
@@ -1448,7 +1463,11 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
     is about mirroring a browser's URL parameters, which the server rejects);
     it is a different mechanism and is **untested on a TELUS account**. It
     costs one extra token fetch per ~4.5 minutes against a rate-limited edge,
-    which is the thing to measure before adopting it.
+    which is the thing to measure before adopting it. Two details from the
+    parent's later revision belong in any port: the token's age is counted from
+    when the token REQUEST was sent, not from when its response arrived (the
+    server may issue it before the response lands), and the connect is bounded
+    per phase rather than by one deadline over the whole handshake.
   - **Reading the SSO authorize URL from the portal's redirect.** The parent
     has native TELUS sign-in using the same three gateway calls as
     `telus_auth_patch.py`, but takes `client_id` and the auth provider from the
@@ -1467,12 +1486,40 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   the parent's retry-without-force-bypass after a 422 on arming applies to this
   panel.
 
-  The parent's camera support is browser-side only: it hands short-lived
-  WebRTC or Janus credentials to a frontend card, its camera entity has no
-  stream source, and nothing reaches RTSP. It does not overlap
-  `camera-bridge/`. Its websocket-driven doorbell and video-analytics events
+  The parent's camera support is browser-side: it hands short-lived WebRTC or
+  Janus credentials to a frontend card, its camera entity has no stream source
+  for those cameras, and nothing reaches RTSP (the one server-side path is an
+  MJPEG proxy for older cameras that report `isMjpeg`). It does not overlap
+  `camera-bridge/`. It does read one field of the stream document that the
+  bridge ignores, the provider's own error code; see E115. Its websocket-driven doorbell and video-analytics events
   (person, vehicle, animal, package) are a possible second source beside this
   fork's activity-feed events.
+
+- **E115 (open) The bridge ignores the reason Alarm.com gives for not offering
+  a stream.** `liveVideoHighestResSources/{camera_id}` carries an `errorEnum`
+  attribute, and the bridge receives it on every session start (it is in the
+  attribute list `telus_rest.py` logs) but never reads its value. When the
+  document comes back without a usable gateway, the session fails with whatever
+  exception the missing field produces, and the status and Home Assistant show
+  a generic failure. The provider has already said why: the parent integration
+  maps the code using the web client's own `VideoSourceError` definitions
+  ([alarm-com-api.md](alarm-com-api.md), section 1.4.1), and the values
+  distinguish a camera that is offline from a login without permission, a
+  stream timeout, an ICE failure and a data-usage cutoff.
+
+  Worth doing because several of those want different responses: "device not
+  connected" is the wedged-camera case the opt-in device kick exists for,
+  "no permissions" will never recover by retrying, and "data usage critical"
+  is the provider throttling the account. The work is: read the code in
+  `telus_rest.get_video_source`, carry it on the failure, show it as a label in
+  `/control/status` and in the stream-state attributes, and decide per code
+  whether the failure should count toward the restart guard.
+
+  **Not established on this account:** which codes the service actually sends
+  when a camera here is offline or wedged, and whether a non-zero code ever
+  arrives alongside a usable gateway. The table is the parent's reading of the
+  web client, not a capture. The first step is to log the value on every
+  session start and look at what a real no-frames outage (E93, E107) carries.
 
 - **E113 (open, dated) Home Assistant rules this integration is behind on.**
   Audited against Home Assistant 2026.12.2's source and `hassfest`, which
