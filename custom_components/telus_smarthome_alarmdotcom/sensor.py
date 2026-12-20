@@ -50,7 +50,7 @@ from homeassistant.const import (
 )
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import DeviceInfo, Entity
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, DiscoveryInfoType
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -69,14 +69,14 @@ from .const import (
     CAMERA_BRIDGE_METRICS_URL,
     CAMERA_BRIDGE_STATUS_URL,
     DATA_ACTIVITY_COORDINATOR,
-    DATA_CONTROLLER,
+    DATA_HUB,
     DATA_STREAM_HEALTH_COORDINATOR,
     DOMAIN,
     STREAM_HEALTH_POLL_INTERVAL_SECONDS,
     TALK_METRICS_POLL_INTERVAL_SECONDS,
 )
-from .controller import AlarmIntegrationController
 from .event import ActivityHistoryCoordinator, _clip_link_for
+from .upstream_platform import async_setup_upstream_platform
 
 LOGGER = logging.getLogger(__name__)
 
@@ -117,11 +117,14 @@ async def async_setup_entry(
     hass: core.HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,  # pylint: disable=unused-argument
 ) -> None:
     """Set up the sensor platform."""
 
-    controller: AlarmIntegrationController = hass.data[DOMAIN][config_entry.entry_id][DATA_CONTROLLER]
+    # The vendored Alarm.com sensors: per-device battery level and status, the
+    # battery summaries and the water-meter readings.
+    await async_setup_upstream_platform("sensor", hass, config_entry, async_add_entities)
+
+    hub = hass.data[DOMAIN][config_entry.entry_id][DATA_HUB]
     activity_coordinator: ActivityHistoryCoordinator = hass.data[DOMAIN][config_entry.entry_id][
         DATA_ACTIVITY_COORDINATOR
     ]
@@ -134,7 +137,7 @@ async def async_setup_entry(
     await metrics_coordinator.async_config_entry_first_refresh_soft()
 
     async_add_entities([
-        AuthHealthSensor(controller, config_entry),
+        AuthHealthSensor(hub, config_entry),
         ActivityFeedSensor(activity_coordinator, config_entry),
         TalkdownStatusSensor(metrics_coordinator, config_entry),
         TalkdownFailuresSensor(metrics_coordinator, config_entry),
@@ -223,14 +226,20 @@ async def async_setup_entry(
     )
 
 
-class AuthHealthSensor(CoordinatorEntity, SensorEntity):  # type: ignore
+class AuthHealthSensor(SensorEntity):
     """Diagnostic sensor reflecting TELUS/Alarm.com session auth health.
 
     Not tied to any single Alarm.com device (unlike the other platforms in
     this integration); it reports on the health of the integration's own
     connection, so it's grouped under a synthetic "integration" device
     rather than a partition/panel device.
+
+    The state is kept by the hub (hub.TelusHub), which records how each full
+    device refresh ended and whether the live update connection is up, and
+    calls this entity back when either changes. Nothing is polled.
     """
+
+    _attr_should_poll = False
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -238,11 +247,9 @@ class AuthHealthSensor(CoordinatorEntity, SensorEntity):  # type: ignore
     _attr_device_class = SensorDeviceClass.ENUM
     _attr_options = AUTH_HEALTH_STATES
 
-    def __init__(self, controller: AlarmIntegrationController, config_entry: ConfigEntry) -> None:
-        """Pass coordinator to CoordinatorEntity."""
-        super().__init__(controller.update_coordinator)
-
-        self._controller = controller
+    def __init__(self, hub: Any, config_entry: ConfigEntry) -> None:
+        """Remember the hub whose health this reports."""
+        self._hub = hub
 
         self._attr_unique_id = f"{config_entry.entry_id}_auth_health"
         self._attr_device_info = DeviceInfo(
@@ -255,17 +262,21 @@ class AuthHealthSensor(CoordinatorEntity, SensorEntity):  # type: ignore
     @property
     def native_value(self) -> str:
         """Return the current auth health state."""
-        return self._controller.auth_health
+        return self._hub.auth_health
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional diagnostic detail."""
         return {
-            "detail": self._controller.auth_health_detail,
+            "detail": self._hub.auth_health_detail,
             "last_success": (
-                self._controller.last_auth_success.isoformat() if self._controller.last_auth_success else None
+                self._hub.last_auth_success.isoformat() if self._hub.last_auth_success else None
             ),
         }
+
+    async def async_added_to_hass(self) -> None:
+        """Write a new state whenever the hub's health changes."""
+        self.async_on_remove(self._hub.async_add_health_listener(self.async_write_ha_state))
 
 
 class ActivityFeedSensor(CoordinatorEntity[ActivityHistoryCoordinator], SensorEntity):
@@ -1038,10 +1049,10 @@ class CameraSolarPanelSensor(CameraSettingsEntity, SensorEntity):
     installation, so borrowing one would trade a vague label for a wrong one.
 
     The secondary reason is structural: every bridge-coordinator-backed camera
-    entity in this integration lives here, and binary_sensor.py is exclusively
-    the pyalarmdotcomajax device-model platform -- it has no coordinator wiring
-    of this kind at all, so putting the first one there would duplicate the
-    plumbing rather than reuse it.
+    entity in this integration lives here, and binary_sensor.py is the vendored
+    Alarm.com zone platform plus one bridge-connectivity entity -- it has no
+    per-camera coordinator wiring of this kind, so putting the first one there
+    would duplicate the plumbing rather than reuse it.
 
     No state class and no statistics: this does not change unless someone
     physically installs or removes a panel.

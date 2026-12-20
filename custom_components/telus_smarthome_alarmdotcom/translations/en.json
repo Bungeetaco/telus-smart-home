@@ -4,35 +4,31 @@
       "must_enable_2fa": "Two-factor authentication must be enabled in order to log in with this provider.",
       "reauth_successful": "Re-authentication was successful",
       "reconfigure_successful": "Reconfiguration was successful",
-      "already_configured_account": "Account is already configured",
-      "unique_id_mismatch": "The credentials entered belong to a different TELUS Smart Home account than the one being reauthenticated/reconfigured. Please enter credentials for the same account, or remove and re-add the integration to switch accounts."
+      "unique_id_mismatch": "The credentials entered belong to a different TELUS Smart Home account than the one being reauthenticated/reconfigured. Please enter credentials for the same account, or remove and re-add the integration to switch accounts.",
+      "already_configured": "Account is already configured",
+      "no_otp_options": "No valid multi-factor authentication methods were found for this account.",
+      "otp_method_lost": "The selected verification method is no longer valid. Please try again."
     },
     "error": {
       "cannot_connect": "Failed to connect",
       "invalid_auth": "Invalid authentication",
-      "invalid_otp": "Invalid one-time password.",
+      "invalid_otp": "Invalid one-time password. Please check your code and try again.",
       "unknown": "Unexpected error",
-      "telus_sso_error": "The TELUS single sign-on flow returned something unexpected. This usually means TELUS changed something server-side, not a wrong password."
+      "telus_invalid_auth": "TELUS rejected the username or password.",
+      "invalid_otp_method": "The selected delivery method is not supported."
     },
     "step": {
       "otp_submit": {
+        "title": "Verify Your Identity",
+        "description": "Enter the verification code requested by email or SMS. If it has not arrived, turn on Send another code and select Submit.\n\n{resend_status}",
         "data": {
-          "otp": "One-Time Password"
-        },
-        "title": "Enter One-Time Password",
-        "description": "If you used the SMS or email authentication methods, an OTP has already been sent to your inbox."
+          "otp": "Security Code",
+          "resend_code": "Send another code (SMS/email)"
+        }
       },
       "reauth_confirm": {
         "description": "TELUS Smart Home needs to re-authenticate your account.",
         "title": "Reauthenticate Integration"
-      },
-      "reconfigure": {
-        "data": {
-          "username": "Username",
-          "password": "Password"
-        },
-        "title": "Update TELUS Smart Home Credentials",
-        "description": "Enter your updated TELUS Smart Home username and password."
       },
       "user": {
         "data": {
@@ -42,9 +38,17 @@
         "title": "Log In to TELUS Smart Home"
       },
       "otp_select_method": {
-        "title": "Select Two Factor Authentication Method",
+        "title": "Verification Method",
+        "description": "TELUS Smart Home requires a security code. How should it be sent?",
         "data": {
-          "otp_method": "Method"
+          "otp_method": "Delivery Method"
+        }
+      },
+      "otp_app_submit": {
+        "title": "Authenticator App Code",
+        "description": "Open the authenticator app linked to your account and enter its current code.",
+        "data": {
+          "otp": "Authenticator App Code"
         }
       }
     }
@@ -52,17 +56,15 @@
   "options": {
     "step": {
       "init": {
+        "title": "General Settings",
         "data": {
-          "arm_code": "Security Code (Locks & Alarm)",
-          "update_interval": "Update Interval",
-          "ws_reconnect_timeout": "Websocket Reconnect Timeout"
+          "arm_code": "Security Code (Alarm)",
+          "remove_arm_code": "Remove Saved Security Code"
         },
         "data_description": {
-          "arm_code": "Sets the code to use when arming the alarm and unlocking locks via Home Assistant. To remove the pin, enter `CLEAR!`.",
-          "update_interval": "Sets the rate at which Home Assistant checks TELUS Smart Home for updates. Be careful! Updating too frequently may result in an account lockout.",
-          "ws_reconnect_timeout": "Sets the time to wait before attempting to reconnect the websocket on disconnection."
-        },
-        "title": "General Settings"
+          "arm_code": "The code Home Assistant asks for before arming or disarming the alarm. Leave blank for none.",
+          "remove_arm_code": "Turn this on and save to clear the saved security code."
+        }
       },
       "modes": {
         "data": {
@@ -75,6 +77,16 @@
         },
         "description": "Set arming behavior for each arming mode.",
         "title": "Arming Mode Profiles"
+      },
+      "polling": {
+        "title": "Refresh Interval",
+        "description": "Device changes arrive as live updates. This is the safety net behind them.",
+        "data": {
+          "full_state_poll_interval": "Full state refresh interval"
+        },
+        "data_description": {
+          "full_state_poll_interval": "Minutes between re-reading every device from TELUS Smart Home, to catch a change a live update missed. Be careful: refreshing too often can get the account rate-limited or locked."
+        }
       },
       "call": {
         "title": "Doorbell Call",
@@ -101,6 +113,18 @@
         "sms": "Text Message",
         "email": "Email"
       }
+    }
+  },
+  "device_automation": {
+    "trigger_type": {
+      "scene_action": "Scene action on {subtype}"
+    },
+    "trigger_subtype": {
+      "scene_001": "Scene 001 (on button)",
+      "scene_002": "Scene 002 (off button)"
+    },
+    "extra_fields": {
+      "value": "Value"
     }
   },
   "entity": {

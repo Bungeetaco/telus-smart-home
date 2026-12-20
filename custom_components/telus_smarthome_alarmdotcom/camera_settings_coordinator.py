@@ -233,8 +233,8 @@ class CameraSettingsCoordinator(RateLimitHoldMixin, DataUpdateCoordinator[dict[s
 
         Returns None. Unlike async_config_entry_first_refresh, a bridge that is
         down (or older than these routes) must not take down the platform it is
-        called from -- the Skybell config entities in number.py/switch.py and the
-        integration diagnostics in sensor.py have nothing to do with the bridge.
+        called from -- the vendored Alarm.com entities those platforms also carry and
+        the integration diagnostics in sensor.py have nothing to do with the bridge.
         Entities simply start out absent/unavailable and appear on a later poll.
 
         This covers the EXCEPTION half of that promise only. The DURATION half is
@@ -267,7 +267,7 @@ async def async_get_camera_settings_coordinator(
     timeout, so a slow or wedged bridge costs up to 20s per camera -- past Home
     Assistant's 60s platform-setup budget with three cameras. Blowing that budget
     aborts whichever of button/number/switch/sensor set up first, taking the
-    Debug buttons, the Skybell config entities and the integration diagnostics
+    Debug buttons, the Alarm.com battery sensors and the integration diagnostics
     down with it: entities that have nothing to do with the bridge. Degrading to
     "the entities show up / populate shortly" is strictly better than that.
 

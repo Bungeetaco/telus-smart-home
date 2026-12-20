@@ -5,7 +5,7 @@
 ### Bring a TELUS Smart Home system — really a white-labeled Alarm.com account — into Home Assistant: the alarm panel, locks, sensors, live camera video, and two-way audio through the doorbell.
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.8.0%2B-049cdb.svg?logo=home-assistant&logoColor=white)](https://www.home-assistant.io/)
+[![Home Assistant](https://img.shields.io/badge/Home%20Assistant-2026.12.0%2B-049cdb.svg?logo=home-assistant&logoColor=white)](https://www.home-assistant.io/)
 [![Camera bridge](https://img.shields.io/badge/camera%20bridge-Docker-2496ED.svg?logo=docker&logoColor=white)](camera-bridge)
 [![Status](https://img.shields.io/badge/status-unofficial%20%26%20reverse--engineered-yellow.svg)](#-status-and-limitations)
 
@@ -19,7 +19,7 @@ TELUS doesn't publish an API, and their portal logs in through TELUS's own SSO/O
 
 ## ✨ Features
 
-- 🛡 **The whole security panel as HA entities** — arm and disarm, lock and unlock, and read every door, motion, and glass-break sensor natively.
+- 🛡 **The whole security panel as HA entities** — arm and disarm, lock and unlock, and read every door, motion, and glass-break sensor natively, updated by push. Thermostats, garage doors and gates, lights, water valves and per-device battery sensors come with the same core; they are untested here, because the account this was built against has none of them.
 - 📹 **Live camera video** — cameras appear as ordinary HA camera entities. A bridge translates Alarm.com's proprietary WebRTC into plain RTSP that HA (and its bundled go2rtc) can play; the integration reads the stream URLs, password included, from the bridge. Video by default; a camera's own **listen** audio can be published on the same stream, opt-in and per camera.
 - 🗣 **Two-way audio ("talkdown")** — speak through the doorbell's speaker from HA, a text-to-speech phrase or any audio clip, via `telus_smarthome_alarmdotcom.speak`, and stop it early with `telus_smarthome_alarmdotcom.stop_speaking`. See [Two-way audio](#-two-way-audio-talkdown).
 - 📞 **Ring-to-phone (opt-in)** — the bridge can place a call through a VoIP provider (VoIP.ms) and connect it to the doorbell's mic and speaker, so a ring you miss in the app reaches you as a real call you can talk through. Off until you configure it, entirely from HA options.
@@ -62,7 +62,7 @@ There are **two pieces** to install:
 
 | Piece | What it does | Required for |
 | --- | --- | --- |
-| [`custom_components/telus_smarthome_alarmdotcom/`](custom_components/telus_smarthome_alarmdotcom) | Panel, locks, sensors, camera, event entities, the `speak` service, and a GUI Reconfigure flow. A fork of [pyalarmdotcom/alarmdotcom](https://github.com/pyalarmdotcom/alarmdotcom) with TELUS SSO login patched in. | Everything |
+| [`custom_components/telus_smarthome_alarmdotcom/`](custom_components/telus_smarthome_alarmdotcom) | Panel, locks, sensors, camera, event entities, the `speak` service, and a GUI Reconfigure flow. Its Alarm.com core is [pyalarmdotcom/alarmdotcom](https://github.com/pyalarmdotcom/alarmdotcom), vendored unmodified so it keeps following the service as that project does; everything the bridge serves is added around it. | Everything |
 | [`camera-bridge/`](camera-bridge) | A standalone Docker service that logs in to TELUS, pulls the WebRTC video, and re-serves it as RTSP, plus a loopback control API for talkdown and ring-to-call. | Live video, audio, talkdown |
 
 They talk over a loopback-only HTTP endpoint and a shared directory for credential and secret handoff. The [architecture doc](docs/architecture.md) has the full picture.
@@ -209,8 +209,10 @@ This is a personal, unofficial integration built by reverse-engineering one TELU
 
 ## 🙏 Acknowledgements
 
-Built on [pyalarmdotcom/alarmdotcom](https://github.com/pyalarmdotcom/alarmdotcom), with the TELUS SSO login and camera path worked out by reverse-engineering a real browser and app session. TELUS Smart Home is a white-label Alarm.com deployment; your mileage may vary by region, plan, and firmware.
+Built on [pyalarmdotcom/alarmdotcom](https://github.com/pyalarmdotcom/alarmdotcom), whose integration and library are included under [`upstream/`](custom_components/telus_smarthome_alarmdotcom/upstream/VENDORED.md), with the camera path worked out by reverse-engineering a real browser and app session. TELUS Smart Home is a white-label Alarm.com deployment; your mileage may vary by region, plan, and firmware.
 
 ## 📄 License
 
-No license has been set for this repo yet. Until one is added, no general grant of rights is implied; treat it as source-available for personal reference.
+No license has been set for this repo's own code yet. Until one is added, no general grant of rights is implied; treat it as source-available for personal reference.
+
+The directory [`custom_components/telus_smarthome_alarmdotcom/upstream/`](custom_components/telus_smarthome_alarmdotcom/upstream/VENDORED.md) is third-party code under its own terms (MIT and Apache-2.0); the license texts and the list of what differs from the original are in that directory.

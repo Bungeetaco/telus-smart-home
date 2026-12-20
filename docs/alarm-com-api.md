@@ -26,9 +26,9 @@ servlet to mint an MWS `SessionToken` without re-entering credentials.
 
 Relevant modules:
 
-- Website session/login: `camera-bridge/bridge/telus_auth.py`, and the Home Assistant
-  integration's `custom_components/telus_smarthome_alarmdotcom/telus_auth_patch.py` (same flow,
-  monkeypatched into `pyalarmdotcomajax`).
+- Website session/login: `camera-bridge/bridge/telus_auth.py`, and, for the Home Assistant
+  integration, the vendored library's own TELUS sign-in
+  (`custom_components/telus_smarthome_alarmdotcom/upstream/_telus_pyalarmdotcomajax/controllers/auth.py`).
 - Website video/events/rules calls: `camera-bridge/bridge/telus_rest.py`.
 - Janus streaming (downstream video): `camera-bridge/bridge/janus_client.py`.
 - MWS auth: `camera-bridge/bridge/mobile_auth.py`.
@@ -141,14 +141,20 @@ ajaxrequestuniquekey: <afg>
 Context-Id: <selected system id>
 ```
 
-Home Assistant note: the same login flow is monkeypatched into `pyalarmdotcomajax`
-by `telus_auth_patch.py`, which additionally rewrites `URL_BASE` to the dealer host
-and repoints a camera-settings extension whose `alarm.com` endpoint was baked in at
-import time. It also treats the library's native `2FA`-requirements check as
-best-effort (the white-label deployment doesn't expose Alarm.com's native 2FA engine
-for that endpoint, since auth already happened at the TELUS gateway), and maps
-transient login statuses to a retry-with-backoff state instead of a hard
-credentials failure.
+Home Assistant note: the integration does not use the bridge's login code. Its
+vendored library signs in on its own when the config entry carries
+`provider: telus`: it loads the portal's `web/Default.aspx`, reads the
+authorization redirect the My TELUS login page was given, posts the credentials
+to the My TELUS password flow, posts the session check, and follows the
+authorization URL to the dashboard. Of those steps only the password post is a
+verdict on the credentials (`400`/`401`/`403`/`423` there mean a wrong password
+or a locked account); a refusal at the session check or a landing anywhere but
+the dashboard arrives after the password was accepted and is reported as an
+unexpected response, which Home Assistant retries, and `429`/`5xx` anywhere as
+service unavailable. That classification is one of the two patches this project
+keeps on the vendored library (see [ha-integration.md](ha-integration.md)).
+This sign-in sequence is verified against a live account, as is the bridge's
+own sequence described above.
 
 ### 1.3 JSON:API conventions
 
@@ -260,12 +266,11 @@ Two lifecycle facts a reimplementer must plan around:
   timeout. Keep a short reconnect timeout (≈30 s) and treat the websocket as
   best-effort: back it with a REST poll (≈300 s) so state still converges when the
   socket is down. Polling much faster than that risks Alarm.com rate-limiting.
-- **A malformed/unknown-device push can kill the whole connection.** In the upstream
-  library, an unrecognised device raised an unhandled error inside the read loop that
-  propagated out and dropped the socket, so any event from a device not in the
-  library's registry (e.g. a bridge-served camera) silently took down *all* real-time
-  updates until the next poll. A robust client swallows per-message parse errors
-  rather than letting one bad frame end the loop.
+- **A malformed/unknown-device push can kill the whole connection.** A client
+  whose read loop lets a per-message error propagate drops the socket on the
+  first event from a device it does not model (e.g. a bridge-served camera), and
+  with it *all* real-time updates until the next poll. A robust client swallows
+  per-message parse errors rather than letting one bad frame end the loop.
 
 Diagnostic tip: a bulk update where *every* device logs an update in the same
 millisecond is a REST poll, not a push; a genuine push touches a single device. Use

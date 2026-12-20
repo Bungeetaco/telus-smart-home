@@ -47,8 +47,8 @@ secrets.env.example for why), then `sudo docker compose up -d --build`.
   its RTSP listener before starting the Python bridge.
 - **The Python bridge** (`bridge/`) logs into TELUS's SSO
   (`telus_auth.py`, a from-scratch reimplementation of the OAuth/cookie dance
-  -- no `pyalarmdotcomajax` dependency here, unlike the separate HA
-  integration), enumerates cameras (`telus_rest.py`), and for each camera
+  -- it shares no code with the separate HA integration, which signs in
+  through its own vendored Alarm.com library), enumerates cameras (`telus_rest.py`), and for each camera
   opens a Janus/WebRTC session (`janus_client.py`) and feeds decoded frames
   into an ffmpeg process that publishes them to MediaMTX over RTSP
   (`ffmpeg_sink.py`). `camera_session.py` owns the per-camera reconnect loop.

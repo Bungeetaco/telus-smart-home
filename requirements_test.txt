@@ -1,0 +1,17 @@
+# What `pytest tests/ha` needs besides the integration's own requirements
+# (manifest.json). Install both under Home Assistant's package constraints; the
+# CI job "Integration tests on Home Assistant" shows how.
+#
+# Home Assistant and its own pytest helper, on the same release.
+homeassistant==2026.12.2
+pytest-homeassistant==2026.12.2
+# What Home Assistant's camera and stream components import; the camera
+# platform cannot be imported without them. Versions come from Home
+# Assistant's own package constraints.
+numpy
+av
+PyTurboJPEG
+# What Home Assistant's tts and ffmpeg components import; the speak service
+# and the camera platform import those components.
+mutagen
+ha-ffmpeg

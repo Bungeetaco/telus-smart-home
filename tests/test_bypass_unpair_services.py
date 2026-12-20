@@ -32,6 +32,7 @@ suffix-based resolution refusals, the DELETE shape, the 404/429 mapping, the
 unreadable-2xx rule, and that no refresh is spent confirming the deletion.
 """
 import asyncio
+import enum
 import logging
 import pathlib
 import sys
@@ -56,23 +57,52 @@ from fakes import (  # noqa: E402
 )
 
 from homeassistant.exceptions import HomeAssistantError  # noqa: E402
-from pyalarmdotcomajax.devices.partition import Partition as libPartition  # noqa: E402
 
 from custom_components.telus_smarthome_alarmdotcom import bypass_service, unpair_service  # noqa: E402
 from custom_components.telus_smarthome_alarmdotcom.const import (  # noqa: E402
-    DATA_CONTROLLER,
+    DATA_HUB,
     DOMAIN,
     SERVICE_BYPASS_SENSORS,
     SERVICE_UNPAIR_ARMING_DEVICE,
 )
 
 
-class RefreshRecorder:
-    def __init__(self):
-        self.requests = 0
+class PartitionState(enum.IntEnum):
+    """The library's partition states, by the names bypass_service reads."""
 
-    async def async_request_refresh(self):
-        self.requests += 1
+    UNKNOWN = 0
+    DISARMED = 1
+    ARMED_STAY = 2
+    ARMED_AWAY = 3
+
+
+class FakePartitions(list):
+    """The library's partition controller: iterable, and it answers which
+    partition lists a device -- from the partitions' own item lists, exactly as
+    the real one does, so a device can only ever resolve to a known partition."""
+
+    def get_device_partition(self, resource_id):
+        for partition in self:
+            if resource_id in partition.items:
+                return partition.id
+        return None
+
+
+class FakeApi:
+    def __init__(self, sensors, partitions):
+        self.sensors = [types.SimpleNamespace(id=sensor_id) for sensor_id in sensors]
+        self.water_sensors = []
+        self.partitions = FakePartitions(partitions)
+        self.reconciles = []
+
+    def request_reconcile(self, reason, delay_s=None):
+        self.reconciles.append(reason)
+
+
+def partition(partition_id, state=PartitionState.DISARMED, name="Panel", items=()):
+    return types.SimpleNamespace(
+        id=partition_id, name=name, items=set(items),
+        attributes=types.SimpleNamespace(state=state))
 
 
 GOOD_PARTITION = {"id": "p1", "has_permission_to_change_state": True,
@@ -94,22 +124,19 @@ def make_env(*, entries=None, sensors=None, partitions=None,
         ]
     hass.data["entity_registry"] = FakeEntityRegistry(entries)
 
+    # sensors: device id -> the partition that lists it (None: no partition
+    # does). partitions: id -> state. The fake library is built from both.
     if sensors is None:
-        sensors = {
-            "s1": types.SimpleNamespace(id_="s1", partition_id="p1"),
-            "s2": types.SimpleNamespace(id_="s2", partition_id="p1"),
-        }
+        sensors = {"s1": "p1", "s2": "p1"}
     if partitions is None:
-        partitions = {"p1": ha_stubs.LibPartition(
-            id_="p1", name="Panel", state=libPartition.DeviceState.DISARMED)}
+        partitions = {"p1": PartitionState.DISARMED}
 
-    controller = types.SimpleNamespace(
-        api=types.SimpleNamespace(devices=types.SimpleNamespace(
-            sensors=dict(sensors), water_sensors={}, partitions=dict(partitions))),
-        update_coordinator=RefreshRecorder(),
-    )
+    hub = types.SimpleNamespace(api=FakeApi(
+        sensors,
+        [partition(pid, state, items=[sid for sid, owner in sensors.items() if owner == pid])
+         for pid, state in partitions.items()]))
     if store:
-        hass.data[DOMAIN] = {"entry1": {DATA_CONTROLLER: controller}}
+        hass.data[DOMAIN] = {"entry1": {DATA_HUB: hub}}
     else:
         hass.data[DOMAIN] = {}
 
@@ -131,7 +158,7 @@ def make_env(*, entries=None, sensors=None, partitions=None,
     )
     bypass_service.async_register_bypass_service(hass)
     handler = hass.services.registered[(DOMAIN, SERVICE_BYPASS_SENSORS)]
-    return types.SimpleNamespace(hass=hass, session=session, controller=controller,
+    return types.SimpleNamespace(hass=hass, session=session, hub=hub,
                                  handler=handler, saved=saved)
 
 
@@ -234,46 +261,41 @@ async def test_two_accounts_and_unloaded_entries_are_refused():
 
 async def test_partition_resolution():
     # Disagreement across partitions: refuse, naming both.
-    sensors = {
-        "s1": types.SimpleNamespace(id_="s1", partition_id="p1"),
-        "s2": types.SimpleNamespace(id_="s2", partition_id="p2"),
-    }
-    env = make_env(sensors=sensors)
+    env = make_env(sensors={"s1": "p1", "s2": "p2"},
+                   partitions={"p1": PartitionState.DISARMED, "p2": PartitionState.DISARMED})
     try:
         await expect_error(
             env.handler(call({"bypass": ["binary_sensor.front_door"],
                               "unbypass": ["binary_sensor.back_door"]})),
-            "different partitions")
+            "different partitions", "p1", "p2")
     finally:
         cleanup(env)
 
-    # Missing partition_id + exactly one known partition: use it.
-    sensors = {"s1": types.SimpleNamespace(id_="s1", partition_id=None)}
-    env = make_env(sensors=sensors, script=[FakeResponse(200, {"status": "ok"})])
+    # Two partitions, both sensors on the second: that is the one posted to.
+    env = make_env(sensors={"s1": "p2", "s2": "p2"},
+                   partitions={"p1": PartitionState.DISARMED, "p2": PartitionState.DISARMED},
+                   partition_read={"partitions": [dict(GOOD_PARTITION, id="p2")]},
+                   script=[FakeResponse(200, {"status": "ok"})])
+    try:
+        await env.handler(call({"bypass": ["binary_sensor.front_door"]}))
+        assert env.session.requests[0]["url"].endswith("/control/partitions/p2/bypass")
+    finally:
+        cleanup(env)
+
+    # No partition lists the sensor + exactly one known partition: use it.
+    env = make_env(sensors={"s1": None}, script=[FakeResponse(200, {"status": "ok"})])
     try:
         await env.handler(call({"bypass": ["binary_sensor.front_door"]}))
         assert env.session.requests[0]["url"].endswith("/control/partitions/p1/bypass")
     finally:
         cleanup(env)
 
-    # Missing partition_id + several partitions: no defensible choice.
-    partitions = {
-        "p1": ha_stubs.LibPartition(id_="p1", state=libPartition.DeviceState.DISARMED),
-        "p2": ha_stubs.LibPartition(id_="p2", state=libPartition.DeviceState.DISARMED),
-    }
-    env = make_env(sensors=sensors, partitions=partitions)
+    # No partition lists the sensor + several partitions: no defensible choice.
+    env = make_env(sensors={"s1": None},
+                   partitions={"p1": PartitionState.DISARMED, "p2": PartitionState.DISARMED})
     try:
         await expect_error(env.handler(call({"bypass": ["binary_sensor.front_door"]})),
                            "refusing to guess")
-    finally:
-        cleanup(env)
-
-    # A partition the account does not have: refuse.
-    sensors = {"s1": types.SimpleNamespace(id_="s1", partition_id="p9")}
-    env = make_env(sensors=sensors)
-    try:
-        await expect_error(env.handler(call({"bypass": ["binary_sensor.front_door"]})),
-                           "not one of this account's partitions")
     finally:
         cleanup(env)
 
@@ -290,9 +312,7 @@ async def test_permission_gates_name_which_gate_refused():
 
     read = {"partitions": [{"id": "p1", "has_permission_to_change_state": True,
                             "can_bypass_when_armed": False}]}
-    partitions = {"p1": ha_stubs.LibPartition(
-        id_="p1", name="Panel", state=libPartition.DeviceState.ARMED_AWAY)}
-    env = make_env(partition_read=read, partitions=partitions)
+    env = make_env(partition_read=read, partitions={"p1": PartitionState.ARMED_AWAY})
     try:
         await expect_error(env.handler(call({"bypass": ["binary_sensor.front_door"]})),
                            "disarm it first")
@@ -344,16 +364,18 @@ async def test_successful_bypass_posts_the_flat_body_and_defers_the_refresh():
             "id lists in one flat object")
         assert request["headers"].get("Authorization") == "Bearer control-secret"
 
-        assert env.controller.update_coordinator.requests == 0, (
+        assert env.hub.api.reconciles == [], (
             "an immediate refresh reads the PRE-bypass state back (measured: "
             "invisible at 5s, visible at 10s) and paints a working call as a no-op")
         assert len(env.hass.later_calls) == 1
         delay, action = env.hass.later_calls[0]
         assert delay == 15, f"the settle delay moved to {delay}"
-        await action()
-        assert env.controller.update_coordinator.requests == 1, (
-            "the delayed callback must ask the coordinator for the refresh "
-            "that shows the sensors' true post-bypass state")
+        # Called the way Home Assistant calls a scheduled action: with the time
+        # it fired, and not awaited.
+        assert action(None) is None, "the delayed action must be a plain callback"
+        assert env.hub.api.reconciles == ["sensor bypass"], (
+            "the delayed callback must ask the library for the one coalesced "
+            "re-read that shows the sensors' true post-bypass state")
     finally:
         cleanup(env)
 

@@ -353,7 +353,7 @@ Assistant UI. There are no YAML settings.
 | --- | --- | --- |
 | `name` | `TELUS Smart Home` | Display name in HACS. |
 | `render_readme` | `true` | Render the repo README as the HACS info page. |
-| `homeassistant` | `2026.8.0` | Minimum Home Assistant version. The integration links devices by registry id (`via_device_id`) and looks that id up with `async_get_device_id_by_identifier`, both of which exist from 2026.8; the doorbell entity's standard `ring` type needs 2026.4. |
+| `homeassistant` | `2026.12.0` | Minimum Home Assistant version: the release the integration and its vendored Alarm.com code are tested against (`requirements_test.txt`). The config flow uses the `Undefined` sentinel of `homeassistant.helpers.typing`, which exists from 2026.12. |
 | `zip_release` | `false` | Install from the repo tree, not a packaged zip release. |
 
 `manifest.json` (how Home Assistant loads the integration):
@@ -364,13 +364,18 @@ Assistant UI. There are no YAML settings.
 | `name` | `TELUS Smart Home` | Display name. |
 | `config_flow` | `true` | Configured through the UI, not YAML. |
 | `integration_type` | `hub` | Presented as a hub integration. |
-| `iot_class` | `cloud_polling` | Talks to a cloud service by polling (plus a websocket, see the options below). |
+| `iot_class` | `cloud_push` | Device state arrives over a websocket; a periodic full refresh is the safety net behind it (see the options below). |
 | `dependencies` | `["http"]` | Home Assistant's HTTP server, which the signed clip-link view registers on. Always present; declaring it fixes the load order. |
-| `requirements` | `pyalarmdotcomajax==0.5.13` | Python packages installed on setup. |
+| `requirements` | `beautifulsoup4`, `click`, `mashumaro`, `phonenumbers`, `pyhumps`, `typer` | Python packages installed on setup: what the vendored Alarm.com library imports. The library itself is not a requirement; it ships inside the integration, under `upstream/`. `tools/sync_upstream.py --check` fails when this list stops covering what the vendored code declares; `click` is listed in addition, because the library imports it without declaring it. |
 | `version` | the current release | Integration version: the single source of truth, kept in lockstep with the git tag (see [development.md](development.md)). |
 
-The config-entry schema is at **version 4** (`ADCFlowHandler.VERSION`); older
-entries are migrated forward.
+The config-entry schema is at **version 5.2** (`ENTRY_VERSION` /
+`ENTRY_MINOR_VERSION` in `__init__.py`, mirrored by `TelusFlowHandler`); older
+entries are migrated forward. The major version is the vendored integration's,
+the minor version this project's. An entry at 5.2 cannot be loaded by a 1.x
+release of this integration, so going back to one needs a copy of Home
+Assistant's `.storage` taken before the update. See
+[ha-integration.md](ha-integration.md) for what the migration does.
 
 ### Initial setup (config flow)
 
@@ -378,45 +383,54 @@ Started from Settings → Devices & Services → Add Integration. Steps:
 
 | Step | Fields | Notes |
 | --- | --- | --- |
-| `user` | Username, Password | The account credentials. Both trimmed of leading/trailing whitespace to guard against a pasted trailing newline reading as a wrong password. |
-| `otp_select_method` | OTP method | Only shown if two-factor is enabled and more than one method exists. If the app authenticator is the only enabled method it is used without prompting. Email/SMS methods trigger a code send. |
-| `otp_submit` | One-time code | The 2FA code. On success a two-factor cookie is stored so future logins skip OTP. |
+| `user` | Username, Password | The account credentials. Both trimmed of leading/trailing whitespace to guard against a pasted trailing newline reading as a wrong password. There is no provider choice: every entry signs in to TELUS and stores `provider: telus`. |
+| `otp_select_method` | Delivery method | Only shown if the sign-in asks for a verification code. If the authenticator app is the only enabled method it is used without prompting. Choosing email or SMS sends a code. |
+| `otp_app_submit` | Authenticator app code | The current code from the authenticator app. |
+| `otp_submit` | Security code, Send another code | The emailed or texted code; turning on "Send another code" requests a new one instead of submitting. On success a trusted-device token is stored so future logins skip the code. |
 
 The config entry's unique id is the account email. This prevents onboarding the
 same account twice and, on reauth/reconfigure, guards against a mistyped or
 wrong-account credential swap silently repointing an existing entry at a different
 account.
 
-On first entry creation the integration also, best-effort, writes the
-camera-bridge credential fallback file and pushes credentials to the bridge's
-control endpoint; see [camera-bridge.md](camera-bridge.md). A bridge that is
-unreachable never fails the config flow.
+Creating an entry tells the camera bridge nothing: the bridge is deployed with
+its own copy of the credentials. It is told when they change, on reauth and
+reconfigure (below).
 
 ### Reauth and reconfigure
 
 - **Reauth** (`reauth_confirm` → `user`) is triggered automatically when the API
-  reports an auth failure; it walks the same credential/OTP steps.
+  reports an auth failure; it walks the same credential/OTP steps. The sign-in
+  is made with the trusted-device token the entry already holds, so an account
+  with two-step verification is only asked for a new code if TELUS no longer
+  trusts that token.
 - **Reconfigure** (Settings → Devices & Services → the integration card →
   three-dot menu → Reconfigure) lets you update username/password in place without
-  deleting and recreating the entry, so entities and devices are preserved. The
-  username field is pre-filled; the password is intentionally never pre-filled.
+  deleting and recreating the entry, so entities and devices are preserved.
+  Neither field is pre-filled.
 
 Both update the entry with `data_updates` (a merge), not a wholesale `data`
 replace, so non-credential data such as the clip-link secret survives, critical
 because that secret must never rotate or every clip link already delivered to a
-phone would break.
+phone would break. Both abort with `unique_id_mismatch`, changing nothing, when
+the credentials belong to a different account than the entry's. And after both,
+once TELUS has accepted the credentials and the entry is updated, the
+integration best-effort writes the camera-bridge credential fallback file and
+pushes the credentials to the bridge's control endpoint; see
+[camera-bridge.md](camera-bridge.md). A bridge that is unreachable never fails
+the flow.
 
 ### Options (options flow)
 
-Reached from the integration card's gear icon. Two screens.
+Reached from the integration card's gear icon. Four screens, in this order;
+the first two are the vendored integration's.
 
-**Screen 1: arm code and intervals (`init`):**
+**Screen 1: arm code (`init`):**
 
 | Option | Key | Default | Meaning |
 | --- | --- | --- | --- |
-| Arm code | `arm_code` | `""` (none) | Code required to arm/disarm the panel, entered as a password field. Enter the literal string `CLEAR!` to clear a previously set code back to empty. |
-| Update interval | `update_interval` | `300` seconds (5 min) | How often the integration polls Alarm.com for state. Entered as a number in seconds. |
-| Websocket reconnect timeout | `ws_reconnect_timeout` | `30` seconds | How long to wait before reconnecting the realtime websocket after it drops. Entered as a number in seconds. |
+| Security code | `arm_code` | `""` (none) | Code Home Assistant asks for before arming or disarming the panel, entered as a password field. The lock does not ask for it. |
+| Remove saved security code | `remove_arm_code` | off | Turn on and save to clear a previously set code. Not stored. |
 
 **Screen 2: arm-mode profiles (`modes`):**
 
@@ -436,6 +450,32 @@ The selectable flags (`CONF_ARM_MODE_OPTIONS`) are the same for each mode:
 | Force Bypass | `force_bypass` | Arm even if some sensors are open, bypassing them. |
 | Arm Silently | `silent_arming` | Suppress the arming countdown/exit tones. |
 | No Entry Delay | `no_entry_delay` | Trigger immediately on entry rather than allowing the entry delay. |
+
+**Screen 3: refresh interval (`polling`):**
+
+| Option | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| Full state refresh interval | `full_state_poll_interval` | `5` minutes | How often every device is re-read from TELUS Smart Home, to catch a change a live update missed. Device changes normally arrive as websocket pushes; this is the safety net behind them. Accepts 5 to 60. The floor is 5 because each refresh re-reads every device from an edge that rate-limits the whole account. |
+
+The vendored integration's version of this screen offers three more settings
+(an activity-feed poll interval and two browser-camera settings). They
+configure vendored features this integration does not run, and are not shown.
+
+**Screen 4: doorbell call (`call`):**
+
+| Option | Key | Default | Meaning |
+| --- | --- | --- | --- |
+| Enable doorbell calls | `call_enabled` | off | The gate for ring-to-phone. |
+| VoIP.ms POP hostname | `call_sip_server` | `""` | The POP the SIP sub-account is registered against. |
+| SIP sub-account | `call_sip_account` | `""` | |
+| SIP password | `call_sip_password` | `""` | Entered as a password field. |
+| Caller ID number | `call_did` | `""` | The DID the call is placed from. |
+| Phone number to call | `call_target` | `""` | The number the doorbell dials, in E.164 form. |
+
+Saving writes the settings to the bridge's shared directory (the fallback that
+survives its restarts) and pushes them to the bridge's `/control/call/settings`;
+both are best-effort, and a bridge that is down picks the file up when it
+returns.
 
 ### Internal control-plane constants
 

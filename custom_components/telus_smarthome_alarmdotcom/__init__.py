@@ -1,79 +1,119 @@
-"""The TELUS Smart Home integration (forked from alarmdotcom for TELUS SSO)."""
+"""The TELUS Smart Home integration.
+
+Two halves share one config entry:
+
+- The Alarm.com half (alarm panel, zones, locks, lights, covers, thermostats,
+  valves, and the sign-in and websocket behind them) is the parent project's
+  integration, vendored unmodified in `upstream/` and driven through
+  `hub.TelusHub`.
+- The camera-bridge half (cameras, activity and doorbell events, camera
+  settings, arming devices, talkdown, clip links, stream health) is this
+  fork's own code and talks only to the bridge on loopback.
+
+This module is the entry setup for both. It does NOT call the vendored
+`async_setup_entry`: that one also starts things this integration deliberately
+leaves off (see `_UPSTREAM_FEATURES_LEFT_OFF`).
+"""
 
 from __future__ import annotations
 
-from . import telus_auth_patch  # noqa: F401  (applies TELUS SSO monkeypatch on import)
-from . import telus_ws_heartbeat_patch  # noqa: F401  (keepalive pings so the push websocket survives idle)
-from . import telus_ws_push_patch  # noqa: F401  (websocket pushes refresh HA entities)
-
-import asyncio
-import json
 import logging
 import re
 import secrets
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
-from pyalarmdotcomajax import OtpRequired
-from pyalarmdotcomajax.exceptions import (
-    AlarmdotcomException,
-    AuthenticationFailed,
-    ConfigureTwoFactorAuthentication,
-)
+from homeassistant.helpers import entity_registry as er
 
 from .bypass_service import async_register_bypass_service, async_remove_bypass_service
-from .unpair_service import async_register_unpair_service, async_remove_unpair_service
 from .camera import CameraBridgeCoordinator
 from .clip_view import TelusClipRedirectView
 from .const import (
-    ALARM_COM_MANUFACTURER,
-    CONF_ARM_AWAY,
-    CONF_ARM_HOME,
-    CONF_ARM_NIGHT,
     CONF_CLIP_LINK_SECRET,
-    CONF_FORCE_BYPASS,
-    CONF_NO_ENTRY_DELAY,
-    CONF_SILENT_ARM,
+    CONF_PROVIDER,
     DATA_ACTIVITY_COORDINATOR,
     DATA_ARMING_DEVICES_COORDINATOR,
     DATA_CAMERA_COORDINATOR,
-    DATA_CONTROLLER,
-    DEBUG_REQ_EVENT,
+    DATA_HUB,
     DOMAIN,
-    LIBRARY_DEVICE_MANUFACTURERS,
     PLATFORMS,
-    SENSOR_SUBTYPE_BLACKLIST,
-    SKYBELL_MANUFACTURER,
+    PROVIDER_TELUS,
     STARTUP_MESSAGE,
 )
-from .controller import AlarmIntegrationController
 from .event import ActivityHistoryCoordinator
 from .speak_service import async_register_speak_service, async_remove_speak_service
+from .unpair_service import async_register_unpair_service, async_remove_unpair_service
 
 LOGGER = logging.getLogger(__name__)
 
+# The config entry schema this integration writes. The major version is the
+# vendored integration's own (its migration steps are reused as they are); the
+# minor version is this fork's, for what a TELUS entry needs beyond them.
+ENTRY_VERSION = 5
+ENTRY_MINOR_VERSION = 2
+
+# What the vendored entry setup starts and this one does not, and why. Each is
+# code that exists in `upstream/` and is simply never run.
+_UPSTREAM_FEATURES_LEFT_OFF = {
+    "activity feed poll": (
+        "polls the website's activity feed every 15 s; this integration reads the same feed "
+        "through the camera bridge, which holds off when TELUS rate-limits"
+    ),
+    "browser-side cameras": (
+        "opens a second live-video consumer on the cameras the bridge already streams, "
+        "and registers a dashboard card"
+    ),
+    "bypass_sensor / unbypass_sensor services": (
+        "a second bypass path beside bypass_sensors, without its safety checks"
+    ),
+    "auto-off and temporary-access services": "not adopted; nothing here depends on them",
+}
+
+# Unique ids the previous, library-0.5 generation of this integration wrote and
+# the vendored platforms write differently. The vendored code builds a
+# sub-entity's id from its display name, the old code from its key.
+_UNIQUE_ID_RENAMES = {
+    "binary_sensor": (re.compile(r"^(\d+-\d+)_malfunction$"), r"\1_Malfunction"),
+    "button": (re.compile(r"^(\d+-\d+)_debug$"), r"\1_Debug"),
+}
+# Entities of that generation with no successor in the same entity domain: the
+# battery state moved to the sensor domain, and the Skybell HD settings were an
+# extension of the old library that the vendored one does not have.
+_UNIQUE_IDS_WITHOUT_SUCCESSOR = {
+    "binary_sensor": re.compile(r"^\d+-\d+_battery$"),
+    "number": re.compile(r"^\d+-\d+_led_brightness$"),
+    "select": re.compile(r"^\d+-\d+_(indoor_chime|outdoor_chime|motion_sensitivity|led_color)$"),
+    "switch": re.compile(r"^\d+-\d+_outdoor_chime_onoff$"),
+}
+
 
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Set up TELUS Smart Home hub from a config entry."""
+    """Set up TELUS Smart Home from a config entry."""
 
-    LOGGER.info("%s: Initializing Alarmdotcom from config entry.", __name__)
+    # Imported here, not at module level: the vendored package pulls in the
+    # embedded library and most of Home Assistant's platform modules, and the
+    # fork's own modules (and their tests) must stay importable without it.
+    from . import upstream
+    from .hub import TelusHub
+    from .upstream.activity_history import ActivityFeedTracker
+    from .upstream.auto_off import AutoOffManager
+
+    import _telus_pyalarmdotcomajax as pyadc
 
     if DOMAIN not in hass.data:
-        # Print startup message
         LOGGER.info(STARTUP_MESSAGE)
-
     hass.data.setdefault(DOMAIN, {})
 
     # Per-install secret signing the clip-redirect links (see clip_view.py).
     # Generated once and then persisted in the entry forever -- the
     # signatures live inside already-delivered phone notifications, so a
     # fresh secret would break every clip link older than itself. Done
-    # before the coordinators below are created so event.py can always
-    # assume the secret exists.
+    # before the hub is initialised: the hub registers an update listener
+    # that reloads the entry on ANY entry update, and this write must not
+    # be the thing that triggers it.
     if CONF_CLIP_LINK_SECRET not in config_entry.data:
         hass.config_entries.async_update_entry(
             config_entry,
@@ -88,387 +128,209 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> b
         hass.http.register_view(TelusClipRedirectView(hass))
         hass.data[DOMAIN]["clip_view_registered"] = True
 
-    #
-    # Initialize Alarm.com Connection & Data Update Coordinator
-    #
+    # Loaded before the hub signs in so that nothing between a successful
+    # sign-in and the platform forward below can fail on local storage.
+    auto_off_manager = AutoOffManager(hass, config_entry.entry_id)
+    await auto_off_manager.async_load()
 
-    controller = AlarmIntegrationController(hass, config_entry)
+    hub = TelusHub(hass, config_entry)
 
+    # hub.initialize() already maps the library's errors to Home Assistant's
+    # (bad credentials -> reauth, anything else -> retry). The two clauses here
+    # catch what could only reach this far if a vendored release stopped doing
+    # so: a login failure must never surface as a generic setup error, which
+    # Home Assistant neither retries nor offers reauth for.
     try:
-        await controller.initialize()
-    except (OtpRequired, AuthenticationFailed) as ex:
-        raise ConfigEntryAuthFailed("Authentication failed. Please try logging in again.") from ex
-    except ConfigureTwoFactorAuthentication as ex:
+        await hub.initialize()
+    except (ConfigEntryAuthFailed, ConfigEntryNotReady):
+        raise
+    except pyadc.AuthenticationException as ex:
         raise ConfigEntryAuthFailed from ex
-    except (TimeoutError, AlarmdotcomException, aiohttp.ClientError) as ex:
+    except (TimeoutError, pyadc.AlarmdotcomException, aiohttp.ClientError) as ex:
         raise ConfigEntryNotReady from ex
 
-    # Camera list coordinator: created here (not inside camera.py) and
-    # refreshed before platforms are forwarded, so it exists in hass.data
-    # for both camera.py and event.py regardless of which one HA's
-    # concurrent platform forwarding happens to set up first.
-    camera_coordinator = CameraBridgeCoordinator(hass, config_entry)
-    # Deliberately async_refresh(), not async_config_entry_first_refresh():
-    # the latter raises ConfigEntryNotReady on failure, which would fail
-    # the *entire* config entry (alarm panel, lock, every other platform)
-    # just because the independently-deployed camera-bridge container
-    # happens to be briefly unreachable at HA startup. async_refresh()
-    # instead logs and leaves coordinator.data empty; camera/event entities
-    # simply appear on a later poll once the bridge responds.
-    await camera_coordinator.async_refresh()
+    try:
+        # Constructed and never started: the vendored lock and sensor platforms
+        # take the tracker as an argument, and an unstarted one makes no request.
+        activity_feed_tracker = ActivityFeedTracker(hub)
 
-    # Same reasoning as camera_coordinator above -- created here (not inside
-    # event.py) and shared via hass.data so sensor.py's activity-feed sensor
-    # can read the exact same data event.py's TelusActivityEvent already
-    # polls, instead of each platform hitting the bridge independently.
-    activity_coordinator = ActivityHistoryCoordinator(hass, config_entry)
-    await activity_coordinator.async_refresh()
-
-    # Store integration data for use during platform setup.
-    hass.data[DOMAIN][config_entry.entry_id] = {
-        DATA_CONTROLLER: controller,
-        DATA_CAMERA_COORDINATOR: camera_coordinator,
-        DATA_ACTIVITY_COORDINATOR: activity_coordinator,
-    }
-
-    #
-    # Initialize WebSocket listener
-    #
-
-    # Tracked via the config entry rather than a bare create_task: the monitor loops
-    # forever (it only exits on WebSocketState.STOPPED), so an untracked task
-    # survived unload and kept running against a controller whose session had
-    # already been closed -- one leaked, permanently-reconnecting task per reload,
-    # and every options-flow save, reauth or reconfigure is a reload.
-    # async_create_background_task also gives asyncio a strong reference to it,
-    # which a bare create_task does not.
-    config_entry.async_create_background_task(
-        hass,
-        controller.async_start_websocket_monitor(),
-        name=f"{DOMAIN}_websocket_monitor",
-    )
-
-    async def _async_stop_controller(event: Event) -> None:
-        """Adapt controller.stop()'s no-arg signature to the bus listener contract,
-        which always passes the Event -- a plain lambda wrapper here would silently
-        create-and-drop the coroutine without awaiting it since HA's dispatcher only
-        awaits listeners that are themselves coroutine functions."""
-        await controller.stop()
-
-    config_entry.async_on_unload(
-        hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_controller)
-    )
-
-    #
-    # Delete devices from Home Assistant that are no longer present on Alarm.com.
-    #
-
-    device_registry = dr.async_get(hass)
-
-    # Get devices from Alarm.com
-    device_ids_via_adc: set[str] = set()
-    for device in controller.api.devices.all.values():
-        if device.device_subtype not in SENSOR_SUBTYPE_BLACKLIST and device.has_state:
-            device_ids_via_adc.add(device.id_)
-
-    # The registry's deleted-device records are deliberately left alone. An
-    # earlier pass purged this domain's records out of `deleted_devices`, which
-    # is an internal container of the registry with no public replacement
-    # (deprecated for any access, removed in 2027.9). Nothing is lost by not
-    # purging: Home Assistant itself restores a deleted device's id, area,
-    # labels and name when a device with the same identifiers is registered
-    # again (a sensor removed from Alarm.com and re-added gets its
-    # customisations back), and expires records orphaned by a removed config
-    # entry on its own schedule.
-
-    # Will be used during virtual device creation.
-    device_ids_via_hass: set[str] = set()
-
-    # Compare against device registry.
-    #
-    # This pass has shipped four separate silent failures, and the shape below
-    # is the sum of their fixes:
-    #   - Removal was decided *inside* the per-identifier loop, so any device whose
-    #     identifier isn't an Alarm.com "<digits>-<digits>" id was deleted on
-    #     EVERY setup: the Activity feed device, the diagnostic "integration"
-    #     device, a camera keyed by anything but an Alarm.com id. Recreated
-    #     immediately afterwards by their platforms, so the symptom wasn't
-    #     missing entities but churn and misleading log lines on every restart.
-    #   - A device with several identifiers was judged on whichever one came first
-    #     out of an unordered set, so a still-present device could be removed
-    #     depending on iteration order.
-    #   - Removal ran once per non-matching identifier, and the second call for the
-    #     same device raises KeyError, aborting setup entirely.
-    #   - The id-shape test alone was not enough: the bridge-served cameras
-    #     (camera.py) and the paired Bluetooth arming phones
-    #     (arming_devices_coordinator.py) are registered under the account's
-    #     Alarm.com device id, in the SAME "<unit>-<n>" namespace as every
-    #     sensor and partition, and the library never lists them -- so every
-    #     boot and reload removed all of them as "no longer present on
-    #     Alarm.com" and their platforms restored them moments later (Home
-    #     Assistant restores a deleted device's id, area, labels and user name
-    #     from its deleted-device record, and each entity on it from the
-    #     entity registry's deleted-entity record, so what it cost was registry
-    #     churn, a remove-then-create of every entity on them, and four
-    #     misleading INFO lines per setup).
-    # It is now one decision per device, made after inspecting all its
-    # identifiers, and it only ever removes a device the library owns: one
-    # whose id looks like an Alarm.com id AND which carries one of the
-    # manufacturer stamps the library-backed registrations put on their
-    # devices (LIBRARY_DEVICE_MANUFACTURERS: base_device.py and the partition
-    # registration below stamp "Alarm.com", the Skybell virtual device
-    # "Skybell"). The id cannot tell the library's devices from this fork's
-    # own; the stamp is how each registering module declares whose device it
-    # is, and the gate reads the same constants the stamps are written from.
-    # The stamp is checked at the removal decision, NOT as an early skip
-    # before the identifier loop: the loop also fills device_ids_via_hass,
-    # which the Skybell pass below reads, and a camera the library and the
-    # bridge both report shares one <unit>-<n> id whose stamp depends on which
-    # platform registered it first -- skipping it here would re-create its
-    # virtual device on every setup.
-    for device_entry in dr.async_entries_for_config_entry(device_registry, config_entry.entry_id):
-        keep = False
-        has_adc_identifier = False
-
-        for identifier_domain, identifier_id in device_entry.identifiers:
-            if identifier_domain != DOMAIN or identifier_id is None:
-                keep = True  # not ours to reason about
-                break
-
-            # Strip the _debug / _malfunction / etc. suffixes attribute entities add.
-            id_matches = re.search(r"([0-9]+-[0-9]+)(?:_[a-zA-Z_]+)*", str(identifier_id))
-            if id_matches is None:
-                # Not an Alarm.com device id -- one of this fork's own devices. The
-                # Alarm.com device list says nothing about whether it's still valid.
-                keep = True
-                break
-
-            has_adc_identifier = True
-            if id_matches.group(1) in device_ids_via_adc:
-                device_ids_via_hass.add(identifier_id)
-                keep = True
-                break
-
-        if (
-            keep
-            or not has_adc_identifier
-            # Registered by camera.py, arming_devices_coordinator.py, event.py
-            # or a service-device platform, whatever its id looks like: the
-            # Alarm.com device list says nothing about whether it's still valid.
-            or device_entry.manufacturer not in LIBRARY_DEVICE_MANUFACTURERS
-        ):
-            continue
-
-        LOGGER.info(
-            "Removing device no longer present on Alarm.com: %s (%s | %s)",
-            device_entry.name,
-            device_entry.identifiers,
-            device_entry.id,
+        config_entry.runtime_data = upstream.AlarmEntryData(
+            hub=hub,
+            auto_off_manager=auto_off_manager,
+            camera_session=None,
+            activity_feed_tracker=activity_feed_tracker,
         )
 
-        device_registry.async_remove_device(device_entry.id)
+        # Camera list coordinator: created here (not inside camera.py) and
+        # refreshed before platforms are forwarded, so it exists in hass.data
+        # for both camera.py and event.py regardless of which one HA's
+        # concurrent platform forwarding happens to set up first.
+        camera_coordinator = CameraBridgeCoordinator(hass, config_entry)
+        # Deliberately async_refresh(), not async_config_entry_first_refresh():
+        # the latter raises ConfigEntryNotReady on failure, which would fail
+        # the *entire* config entry (alarm panel, lock, every other platform)
+        # just because the independently-deployed camera-bridge container
+        # happens to be briefly unreachable at HA startup. async_refresh()
+        # instead logs and leaves coordinator.data empty; camera/event entities
+        # simply appear on a later poll once the bridge responds.
+        await camera_coordinator.async_refresh()
 
-    # Create virtual DEVICES.
-    # Currently, only Skybell cameras are virtual devices. We support modifying configuration attributes but not viewing video.
-    for camera in controller.api.devices.cameras.values():
-        # Check if camera already created.
-        if camera.id_ in device_ids_via_hass:
-            continue
+        # Same reasoning as camera_coordinator above -- created here (not inside
+        # event.py) and shared via hass.data so sensor.py's activity-feed sensor
+        # can read the exact same data event.py's TelusActivityEvent already
+        # polls, instead of each platform hitting the bridge independently.
+        activity_coordinator = ActivityHistoryCoordinator(hass, config_entry)
+        await activity_coordinator.async_refresh()
 
+        hass.data[DOMAIN][config_entry.entry_id] = {
+            DATA_HUB: hub,
+            DATA_CAMERA_COORDINATOR: camera_coordinator,
+            DATA_ACTIVITY_COORDINATOR: activity_coordinator,
+        }
+
+        # Register the devices other devices link to BEFORE the platforms are
+        # set up. Links are by registry id (`via_device_id`), looked up scoped
+        # to this entry when an entity is built; the platforms are set up
+        # concurrently, so without this the first platform's entities would
+        # find no partition device and come up unlinked. Only the identifier
+        # and the name are given: the vendored platforms fill in the rest from
+        # the resource, and a value set here would be overwritten or fight them.
+        device_registry = dr.async_get(hass)
+        for partition in hub.api.partitions:
+            device_registry.async_get_or_create(
+                config_entry_id=config_entry.entry_id,
+                identifiers={(DOMAIN, partition.id)},
+                name=partition.name,
+            )
         device_registry.async_get_or_create(
             config_entry_id=config_entry.entry_id,
-            connections={(dr.CONNECTION_NETWORK_MAC, str(camera.mac_address))},
-            identifiers={(DOMAIN, camera.id_)},
-            name=camera.name,
-            model="Skybell HD",
-            manufacturer=SKYBELL_MANUFACTURER,
+            identifiers={(DOMAIN, f"{config_entry.entry_id}_integration")},
+            name="TELUS Smart Home Integration",
+            manufacturer="TELUS",
+            entry_type=dr.DeviceEntryType.SERVICE,
         )
 
-    # Register the two kinds of device every other device links to BEFORE the
-    # platforms are set up. Links are by registry id (`via_device_id`), which
-    # base_device.py and arming_devices_coordinator.py look up scoped to this
-    # entry when an entity is built; the platforms are set up concurrently, so
-    # without this the first platform's entities would find no partition
-    # device and silently come up unlinked. Registering by identifier here and
-    # again from each platform's DeviceInfo lands on the same device (same
-    # identifier, same config entry) and merges the rest of its details.
-    for partition in controller.api.devices.partitions.values():
-        device_registry.async_get_or_create(
-            config_entry_id=config_entry.entry_id,
-            identifiers={(DOMAIN, partition.id_)},
-            name=partition.name,
-            manufacturer=ALARM_COM_MANUFACTURER,
-        )
-    device_registry.async_get_or_create(
-        config_entry_id=config_entry.entry_id,
-        identifiers={(DOMAIN, f"{config_entry.entry_id}_integration")},
-        name="TELUS Smart Home Integration",
-        manufacturer="TELUS",
-        entry_type=dr.DeviceEntryType.SERVICE,
-    )
+        await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
+    except BaseException:
+        # Nothing was forwarded, or forwarding itself failed: release the
+        # session, the websocket, the refresh timer and the update listener the
+        # hub holds, or each failed setup would leave a live one behind.
+        hass.data[DOMAIN].pop(config_entry.entry_id, None)
+        await hub.async_shutdown()
+        raise
 
-    # Create real devices
-    await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
-
-    # Register the talkdown service (telus_smarthome_alarmdotcom.speak). Once per HA run and
-    # guarded by has_service inside -- reloads land here again but re-registration
-    # is a no-op, same spirit as the clip_view "once per HA run" guard above.
+    # The fork's own services. Once per HA run and guarded by has_service inside
+    # each -- reloads land here again but re-registration is a no-op. The bypass
+    # service is a MANUAL action only and is deliberately not wired into the arm
+    # path (see bypass_service.py).
     async_register_speak_service(hass)
-
-    # Register the manual selective-sensor-bypass service
-    # (telus_smarthome_alarmdotcom.bypass_sensors). Same once-per-HA-run, has_service-guarded
-    # lifecycle as the talkdown services above. It is a MANUAL action only and is
-    # deliberately not wired into the arm path -- CONF_FORCE_BYPASS remains the
-    # only bypass that happens as a side effect of arming (see bypass_service.py).
     async_register_bypass_service(hass)
     async_register_unpair_service(hass)
 
-    async def handle_telus_smarthome_alarmdotcom_debug_request_event(event: Event) -> None:
-        """Dump debug data when requested via Home Assistant event."""
+    @callback
+    def handle_debug_request_event(event: Event) -> None:
+        """Answer a press of a device's Debug button.
 
-        event_device = controller.api.devices.get(str(event.data.get("device_id")))
-
+        The vendored button fires this event with the resource id. The
+        resource's JSON can carry account details, so only its presence is
+        logged, as in the vendored handler this replaces.
+        """
+        resource_id = str(event.data.get("resource_id"))
+        resource = hub.api.resources.get(resource_id)
+        if resource is None:
+            LOGGER.warning("ALARM.COM DEBUG DATA FOR %s: No such device.", resource_id.upper())
+            return
         LOGGER.warning(
-            "ALARM.COM DEBUG DATA FOR %s: %s",
-            str(event_device.name).upper(),
-            json.dumps(event_device.debug_data),
+            "ALARM.COM DEBUG DATA FOR %s: resource present (payload omitted for security)",
+            str(getattr(resource, "name", resource_id)).upper(),
         )
 
-    # Listen for debug entity requests. Wrapped in async_on_unload (same pattern as
-    # the EVENT_HOMEASSISTANT_STOP listener above) so a reload doesn't leave a stale
-    # duplicate listener registered against a controller whose session may already be
-    # closed -- unwrapped, every options-flow save/reauth/reconfigure added another.
     config_entry.async_on_unload(
-        hass.bus.async_listen(DEBUG_REQ_EVENT, handle_telus_smarthome_alarmdotcom_debug_request_event)
+        hass.bus.async_listen(upstream.DEBUG_REQ_EVENT, handle_debug_request_event)
     )
 
-    LOGGER.info("%s: Finished initializing Alarmdotcom from config entry.", __name__)
-
+    LOGGER.debug(
+        "Vendored features not started: %s",
+        "; ".join(f"{name} ({why})" for name, why in _UPSTREAM_FEATURES_LEFT_OFF.items()),
+    )
     return True
 
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Migrate old entry."""
+    """Bring an older entry to the schema this version writes.
 
-    #
-    # To v2
-    #
+    Two layers. The vendored integration's own steps take the entry to its
+    current major version; they are the same steps this fork carried up to
+    version 4, plus the parent's later ones. On top of that, one fork step
+    (minor version 2) does what an entry made by the library-0.5 generation of
+    this integration needs and the parent has no reason to do.
+    """
+    if config_entry.version > ENTRY_VERSION:
+        # Written by a newer release. Refuse, so the entry is not loaded with
+        # a schema this code does not know; Home Assistant keeps it untouched.
+        LOGGER.error(
+            "Config entry is version %s.%s, newer than this release understands (%s.%s).",
+            config_entry.version, config_entry.minor_version, ENTRY_VERSION, ENTRY_MINOR_VERSION,
+        )
+        return False
 
-    if config_entry.version == 1:
-        LOGGER.debug("Migrating from version %s", config_entry.version)
+    from . import upstream
 
-        v2_options = {**config_entry.options}
+    if config_entry.version < ENTRY_VERSION:
+        if not await upstream.async_migrate_entry(hass, config_entry):
+            return False
+        if config_entry.version != ENTRY_VERSION:
+            LOGGER.error(
+                "The vendored migration stopped at version %s, expected %s.",
+                config_entry.version, ENTRY_VERSION,
+            )
+            return False
 
-        v2_options["use_arm_code"] = bool(config_entry.options.get("arm_code"))
-
-        v2_options["arm_code"] = str(arm_code) if (arm_code := config_entry.options.get("arm_code")) else ""
-
-        config_entry.version = 2
-
-        hass.config_entries.async_update_entry(config_entry, data={**config_entry.data}, options=v2_options)
-
-        LOGGER.info("Migration to version %s successful", config_entry.version)
-
-    #
-    # To v3
-    #
-
-    if config_entry.version == 2:
-        LOGGER.debug("Migrating from version %s", config_entry.version)
-
-        v3_options = {**config_entry.options}
-
-        if not v3_options.get("use_arm_code"):
-            v3_options["arm_code"] = None
-
-        # Populate Arm Home
-        new_arm_home = []
-
-        if v3_options.get("force_bypass") in ["Stay Only", "Always"]:
-            new_arm_home.append("bypass")
-        if v3_options.get("silent_arming") in ["Stay Only", "Always"]:
-            new_arm_home.append("silent")
-        if v3_options.get("no_entry_delay") not in ["Stay Only", "Always"]:
-            new_arm_home.append("delay")
-
-        v3_options[CONF_ARM_HOME] = new_arm_home
-
-        # Populate Arm Away
-        new_arm_away = []
-
-        if v3_options.get("force_bypass") in ["Away Only", "Always"]:
-            new_arm_away.append("bypass")
-        if v3_options.get("silent_arming") in ["Away Only", "Always"]:
-            new_arm_away.append("silent")
-        if v3_options.get("no_entry_delay") not in ["Away Only", "Always"]:
-            new_arm_away.append("delay")
-
-        v3_options[CONF_ARM_AWAY] = new_arm_away
-
-        # Populate Arm Night
-        new_arm_night = []
-
-        if v3_options.get("force_bypass") == "Always":
-            new_arm_night.append("bypass")
-        if v3_options.get("silent_arming") == "Always":
-            new_arm_night.append("silent")
-        if v3_options.get("no_entry_delay") != "Always":
-            new_arm_night.append("delay")
-
-        v3_options[CONF_ARM_NIGHT] = new_arm_night
-
-        config_entry.version = 3
-
-        # Purge deprecated config options.
-
-        if v3_options.get("use_arm_code"):
-            v3_options["use_arm_code"] = None
-        if v3_options.get("force_bypass"):
-            v3_options["force_bypass"] = None
-        if v3_options.get("silent_arming"):
-            v3_options["silent_arming"] = None
-        if v3_options.get("no_entry_delay"):
-            v3_options["no_entry_delay"] = None
-
-        hass.config_entries.async_update_entry(config_entry, data={**config_entry.data}, options=v3_options)
-
-        LOGGER.info("Migration to version %s successful", config_entry.version)
-
-    #
-    # To v4
-    #
-
-    if config_entry.version == 3:
-        LOGGER.debug("Migrating from version %s", config_entry.version)
-
-        v4_options: dict = {**config_entry.options}
-
-        # Purge config options deprecated and set to None in v3 migration.
-        v4_options.pop("use_arm_code", None)
-        v4_options.pop("force_bypass", None)
-        v4_options.pop("silent_arming", None)
-        v4_options.pop("no_entry_delay", None)
-
-        # Make config option names more explicit. This allows for future rollout of selective bypass when arming.
-        for arm_mode in (CONF_ARM_HOME, CONF_ARM_AWAY, CONF_ARM_NIGHT):
-            if arm_mode in v4_options:
-                if "bypass" in v4_options[arm_mode]:
-                    v4_options[arm_mode].remove("bypass")
-                    v4_options[arm_mode].append(CONF_FORCE_BYPASS)
-                if "silent" in v4_options[arm_mode]:
-                    v4_options[arm_mode].remove("silent")
-                    v4_options[arm_mode].append(CONF_SILENT_ARM)
-                if "delay" in v4_options[arm_mode]:
-                    v4_options[arm_mode].remove("delay")
-                    v4_options[arm_mode].append(CONF_NO_ENTRY_DELAY)
-
-        config_entry.version = 4
-
-        hass.config_entries.async_update_entry(config_entry, data={**config_entry.data}, options=v4_options)
-
-        LOGGER.info("Migration to version %s successful", config_entry.version)
+    if config_entry.minor_version < ENTRY_MINOR_VERSION:
+        _async_migrate_registry(hass, config_entry)
+        hass.config_entries.async_update_entry(
+            config_entry,
+            # Every entry of this integration is a TELUS account. Without the
+            # key the vendored hub signs in to Alarm.com itself, with TELUS
+            # credentials.
+            data={**config_entry.data, CONF_PROVIDER: PROVIDER_TELUS},
+            minor_version=ENTRY_MINOR_VERSION,
+        )
+        LOGGER.info("Migration to version %s.%s successful", ENTRY_VERSION, ENTRY_MINOR_VERSION)
 
     return True
+
+
+@callback
+def _async_migrate_registry(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    """Carry the old generation's entities over to the ids the vendored code uses.
+
+    Runs in the entry migration, which Home Assistant finishes before it sets up
+    any platform: an entity whose id still had the old spelling when its
+    platform came up would be created a second time under the new one, and the
+    original, with its history and its place in dashboards, left behind dead.
+    """
+    registry = er.async_get(hass)
+    for entry in er.async_entries_for_config_entry(registry, config_entry.entry_id):
+        if entry.platform != DOMAIN:
+            continue
+
+        if (rename := _UNIQUE_ID_RENAMES.get(entry.domain)) is not None:
+            pattern, replacement = rename
+            new_unique_id = pattern.sub(replacement, entry.unique_id)
+            if new_unique_id != entry.unique_id:
+                if registry.async_get_entity_id(entry.domain, DOMAIN, new_unique_id) is not None:
+                    LOGGER.warning(
+                        "Not renaming %s: an entity with the new unique id already exists.", entry.entity_id
+                    )
+                else:
+                    registry.async_update_entity(entry.entity_id, new_unique_id=new_unique_id)
+                continue
+
+        pattern = _UNIQUE_IDS_WITHOUT_SUCCESSOR.get(entry.domain)
+        if pattern is not None and pattern.match(entry.unique_id):
+            LOGGER.info("Removing %s: this release has no entity that replaces it.", entry.entity_id)
+            registry.async_remove(entry.entity_id)
 
 
 async def async_remove_config_entry_device(
@@ -478,22 +340,17 @@ async def async_remove_config_entry_device(
 
     Home Assistant only offers the button when the integration implements this
     hook; without it the UI answers "Config entry does not support device
-    removal", which is what left the retired bridge-served doorbell -- every
-    entity unavailable, nothing reporting it any more -- undeletable. The prune
-    pass at setup cannot cover that case by design: it only ever removes
-    library-stamped devices, because the bridge cameras and the paired phones
-    share the library's id namespace without being in its list.
+    removal", which is what left a retired bridge-served doorbell -- every
+    entity unavailable, nothing reporting it any more -- undeletable.
 
     The answer is yes only when NOTHING in the loaded entry still reports the
-    device: not the library's device tree (zones, partitions, Skybell cameras),
-    not the bridge's camera list, not the paired-phone coordinator, and never
-    this fork's own service and activity devices. Any device still reported
-    would be recreated by its platform on the next poll, so the delete would
-    only churn the registry. Identifiers carry the same attribute suffixes the
-    prune pass strips (`<id>_debug`, `<id>_malfunction`), so the bare Alarm.com
-    id is compared, never the whole string. A device none of whose identifiers
-    are ours is not ours to keep, and an entry that is not loaded protects
-    nothing (the UI never asks in that state; the hook must still not raise).
+    device: not the library (any resource, the system itself), not the
+    bridge's camera list, not the paired-phone coordinator, and never this
+    fork's own service and activity devices. Any device still reported would be
+    recreated by its platform on the next update, so the delete would only
+    churn the registry. A device none of whose identifiers are ours is not ours
+    to keep, and an entry that is not loaded protects nothing (the UI never
+    asks in that state; the hook must still not raise).
     """
     data = (hass.data.get(DOMAIN) or {}).get(config_entry.entry_id)
     if not data:
@@ -503,42 +360,39 @@ async def async_remove_config_entry_device(
         f"{config_entry.entry_id}_integration",
         f"{config_entry.entry_id}_activity",
     }
-    controller = data.get(DATA_CONTROLLER)
-    devices = getattr(getattr(controller, "api", None), "devices", None)
-    for tree in ("all", "cameras", "partitions"):
-        present.update(str(key) for key in (getattr(devices, tree, None) or {}))
+    api = getattr(data.get(DATA_HUB), "api", None)
+    if api is not None:
+        present.update(str(key) for key in api.resources)
+        try:
+            present.add(str(api.active_system.id))
+        except Exception:  # no active system: nothing more to protect
+            pass
     for coordinator_key in (DATA_CAMERA_COORDINATOR, DATA_ARMING_DEVICES_COORDINATOR):
         coordinator = data.get(coordinator_key)
         present.update(str(key) for key in (getattr(coordinator, "data", None) or {}))
 
-    for identifier_domain, identifier_id in device_entry.identifiers:
-        if identifier_domain != DOMAIN or identifier_id is None:
-            continue
-        identifier = str(identifier_id)
-        if identifier in present:
-            return False
-        id_matches = re.match(r"([0-9]+-[0-9]+)", identifier)
-        if id_matches is not None and id_matches.group(1) in present:
-            return False
-    return True
+    return not any(
+        identifier_domain == DOMAIN and identifier_id is not None and str(identifier_id) in present
+        for identifier_domain, identifier_id in device_entry.identifiers
+    )
 
 
 async def async_unload_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Unload a config entry."""
 
-    controller: AlarmIntegrationController = hass.data[DOMAIN].pop(config_entry.entry_id)[DATA_CONTROLLER]
+    data = hass.data[DOMAIN].pop(config_entry.entry_id)
+    hub = data[DATA_HUB]
 
-    # controller.stop() also releases the controller's aiohttp ClientSession
-    # (release_websession()) -- calling only stop_websocket()/stop_keep_alive()
-    # here previously skipped that, leaking one session per reload (every
-    # options-flow save, reauth, or reconfigure).
-    await controller.stop()
+    await config_entry.runtime_data.auto_off_manager.async_unload()
 
-    unload_ok: bool = await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
+    # The vendored close(): stops the reconnect task, the refresh timer and the
+    # update listener, closes the session, then unloads every platform in the
+    # list hub.py made this integration's own.
+    unload_ok: bool = await hub.close()
     if unload_ok:
-        LOGGER.debug("%s: Unloaded Alarm.com config entry.", __name__)
+        LOGGER.debug("%s: Unloaded TELUS Smart Home config entry.", __name__)
 
-    # Remove the shared speak and bypass services once no config entries remain.
+    # Remove the shared services once no config entries remain.
     # "clip_view_registered" is a per-HA-run sentinel, not an entry, so exclude it
     # when deciding whether this was the last entry.
     remaining_entries = [key for key in hass.data.get(DOMAIN, {}) if key != "clip_view_registered"]

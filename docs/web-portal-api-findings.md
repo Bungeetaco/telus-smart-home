@@ -2,8 +2,8 @@
 
 A HAR capture of a full browsing session in the alarm.com web portal, inventoried
 the same way as [mobile-api-findings.md](mobile-api-findings.md). This is the
-**website API**, the one the integration already authenticates to via
-`pyalarmdotcomajax` (cookie session + `ajaxrequestuniquekey` header), so
+**website API**, the one the integration already authenticates to via its
+vendored Alarm.com library (cookie session + `ajaxrequestuniquekey` header), so
 everything here is reachable with the session the integration already holds.
 
 ~180 distinct endpoints were observed. Most are read-only page data; the

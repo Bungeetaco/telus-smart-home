@@ -5,6 +5,9 @@ Contributor notes for working on this project and cutting a release.
 ## Repository layout
 
 - `custom_components/telus_smarthome_alarmdotcom/`: the Home Assistant custom integration. See [ha-integration.md](ha-integration.md).
+  - `upstream/` inside it: the parent integration and its Alarm.com library, vendored. Generated, never edited by hand; see [The vendored Alarm.com code](#the-vendored-alarmcom-code).
+- `tools/sync_upstream.py` and `tools/upstream_patches/`: what generates `upstream/`.
+- `tests/`: the integration's tests (`tests/test_*.py` on stubs, `tests/ha/` on a real Home Assistant).
 - `camera-bridge/`: the standalone camera-bridge container. See [camera-bridge.md](camera-bridge.md).
 - `docs/`: this documentation set (start at [README.md](README.md) / [architecture.md](architecture.md)).
 
@@ -46,14 +49,15 @@ A bridge-only change still rides in the same integration version bump; note it i
 
 ## Tests
 
-There are two suites, one per component, run by two separate CI jobs on every
-pull request. Both follow the same conventions and neither needs a test runner
-installed.
+There are three sets of tests, run by separate CI jobs on every pull request.
+The first two follow the same conventions and need no test runner installed;
+the third is a pytest suite on a real Home Assistant.
 
 | Where | Covers | Run it |
 |---|---|---|
 | `camera-bridge/tests/` | the bridge | `cd camera-bridge && TELUS_EMAIL=x TELUS_PASSWORD=y python3 tests/test_camera_session.py` |
-| `tests/` (repo root) | the Home Assistant integration | `python3 tests/test_stream_health_sensors.py`, from the repo root |
+| `tests/test_*.py` (repo root) | the integration's bridge-served features, on stubs | `python3 tests/test_stream_health_sensors.py`, from the repo root |
+| `tests/ha/` | the integration inside Home Assistant, vendored code included | `python -m pytest tests/ha`, from the repo root |
 
 CI runs **every** `test_*.py` in each directory, so a new file is picked up with
 no list to update.
@@ -101,8 +105,16 @@ Conventions every suite follows:
 
 ### The integration suites
 
-`tests/` at the repository root covers `custom_components/telus_smarthome_alarmdotcom/`.
-Same conventions as the bridge's (plain scripts, one line per test, ending in
+The integration has two tiers, and which one a test belongs in is decided by
+what it has to reach. The script suites in `tests/test_*.py` run on stubs: they
+cover this project's bridge-served features and **cannot reach the vendored
+code**, which needs a real Home Assistant and its own requirements. Everything
+that involves the vendored code (entry setup and migration, the hub, the
+fences, the config flow, the library patches) is in `tests/ha/`, described
+[below](#the-home-assistant-suites).
+
+`tests/test_*.py` at the repository root follows the
+same conventions as the bridge's (plain scripts, one line per test, ending in
 `RESULT: PASS` / `RESULT: FAIL (n)` and exiting non-zero) and the same
 requirement that each suite's docstring names the invisible failure it exists to
 catch. Run one from the repo root:
@@ -113,23 +125,17 @@ python3 tests/test_stream_health_sensors.py
 
 The only third-party package needed is **aiohttp**, which is what CI installs.
 
-**Home Assistant is deliberately not installed; it is stubbed.** The integration
+**For this tier Home Assistant is deliberately not installed; it is stubbed.** The integration
 imports `homeassistant.*` at module scope, so something has to answer to that
 name. `tests/ha_stubs.py` registers a small package tree in `sys.modules` before
 the integration is imported, so the **real** integration modules load and the
 real derivations run against stand-in base classes. The reasoning, in full:
 
-- `pip install homeassistant` does resolve on the interpreter CI pins, but pulls
-  in the order of a hundred transitive packages: grpcio, boto3, pillow,
-  cryptography, bleak/dbus-fast, zeroconf, SQLAlchemy, and PyRIC, which has no
-  wheel and builds from source, to supply a handful of base classes.
-- Exercising entity behaviour for real on top of that needs
-  `pytest-homeassistant-custom-component`, which pins one exact Home Assistant
-  version. That is a version-lock treadmill this repo gets nothing back from, and
-  a second test framework alongside the bridge's plain scripts.
-- The logic worth pinning is pure: a counter compared across polls, a string
+- The logic these suites pin is pure: a counter compared across polls, a string
   classifier, an id-set dedup. None of it needs an event loop, an entity
   registry or a state machine.
+- A stub tree keeps these suites plain scripts like the bridge's, runnable with
+  nothing installed but aiohttp, in well under a second each.
 
 **The limit of that choice, stated so nobody mistakes it for coverage it isn't:
 the stubs assert nothing about Home Assistant's real API.** If upstream changes
@@ -143,51 +149,80 @@ gap deliberately, and both must be preserved when the stubs are extended:
   reject a type outside `event_types`.
 - Nothing in the stub tree is auto-magic: no `MagicMock`, no `__getattr__` that
   invents attributes. An integration module that starts using a name the stubs
-  do not define fails loudly rather than exercising a fiction. The same applies
-  to the three-attribute `pyalarmdotcomajax` stub. (`controller.py` and the three
-  import-time patch modules are stubbed wholesale, because importing them applies
-  the monkeypatches and needs the real library; the patches are guarded at import
-  time and exercised by CI's `check_patch.py` job instead. Two suites load a real
-  file over those stubs on purpose: `ha_stubs.load_real_controller()` and
-  `ha_stubs.load_real_auth_patch()` give the library stub the names the file
-  reads at import and load it in place, and the stand-ins they add are scripted
-  and recording, never magic.)
+  do not define fails loudly rather than exercising a fiction.
+- The vendored package is not stubbed and not reachable. The integration modules
+  these suites import reach it only lazily, at platform setup, which these
+  suites do not run; the integration's `__init__.py` is never executed here.
 
 | Suite | What it pins |
 |---|---|
 | `test_stream_health_sensors.py` | The bridge-fed stream-health sensors, including that `no_media` is a reportable state rather than one that degrades to unknown. Above all `CameraAudioStateSensor`'s derivation: the four states, and the four ways a false `stalled` could be fabricated: an unanswered poll (both the `last_poll_ok` flag and the identical payload object it hands back), a failed poll, a counter reset on a bridge restart, and the first poll of the entity's life. Also the per-poll delta (suppressed rather than negative across a reset), that `not_consuming` drops the remembered count so re-enabling audio starts a fresh comparison, that a bridge too old to report `audio_consumed` reads unknown rather than a fabricated `not_consuming`, and that every derivable state is inside `_attr_options` (an ENUM sensor whose state falls outside its options errors on every update). Plus `CameraStreamStateSensor`'s payload mapping and its degradation of an unknown bridge state to unknown-with-`raw_state`, `CameraDroppedFramesSensor`'s mapping and `total_increasing` class, and the coordinator's two failure flags: an unanswered `/control/status` keeps the previous payload rather than flapping every entity to unavailable, a transport failure raises `UpdateFailed`, and both record `last_poll_ok = False`. |
 | `test_event_entities.py` | The Activity-feed event entities. The doorbell matcher keys on TELUS's untranslated `event_type_name` enum: a French-described press fires, and an entry whose *description* says "Button Push" while its enum says otherwise does not; this account's feed has been observed in both French and English for the same event kinds, and a text match would simply stop firing the day the account locale changed. Also the per-page id-set dedup: a restart baselines on the current page and replays nothing, two presses sharing one timestamp both fire (a high-water mark would suppress the siblings forever), an empty page is a failed poll that neither becomes nor clears the baseline, and two presses in one poll fire oldest-first with one state write each. Plus `_classify` across both locales and the containment of its output in `EVENT_TYPES`, `_event_time` ordering across the two timestamp formats TELUS emits (a string sort gets them backwards), `_is_doorbell`'s any-one-of-three chime capabilities, and `TelusActivityEvent`'s single extra fire when TELUS attaches a clip a poll or two after the entry. |
 | `test_bridge_hold.py` | `RateLimitHoldMixin` (`bridge_client.py`, backlog E105) on the real TELUS-backed coordinators: a bridge `429` keeps the last page instead of failing the poll, the coordinator makes **no bridge call** while held (the scripted `bridge_get` counts calls), the hold lasts the bridge's bounded `Retry-After` and expires on its own, the settings sweep stops at the first 429 and keeps every camera, other errors are still `UpdateFailed`, and the loopback-only camera-list coordinator is unchanged. |
-| `test_ws_backoff.py` | `ws_backoff.reconnect_delay` (backlog E106): a socket that connected reconnects on the configured delay, the first failed attempt is retried after the quick-retry delay (never longer than the base), later failures double the base up to the cap, and the cap can never make failures reconnect faster than successes. |
-| `test_ws_log_filter.py` | `ws_log_filter.ConnectFailureFilter` (backlog E106): a connect-phase transport failure from the library logger becomes one WARNING line that names the exception class and carries neither the traceback nor the URL (which embeds the websocket token); any other exception keeps its traceback; records without an exception are untouched; `install()` attaches exactly one filter to the library logger. Both failure modes are silent: too loose loses the traceback of a real library bug, too tight (or not installed) writes a token-bearing traceback per failed connect. |
 | `test_clip_links.py` | The signed clip links (`clip_view.py`): the one unauthenticated, internet-reachable surface the integration adds. The HMAC binds the event id AND the expiry (a signature for one id authorises nothing about its near-sequential neighbour; a client cannot stretch its own link's life), the 401-vs-410 split is only reachable with a valid mac, a non-ASCII signature is a clean 401 rather than the 500 `hmac.compare_digest` would raise, a malformed event id is refused without echoing its bytes into the log, any configured entry's secret validates, every bridge failure maps to its documented status (404/503/504) instead of a traceback, and every response -- success and refusal alike -- carries the no-store/no-referrer hygiene headers. |
-| `test_device_links.py` | The device-registry links (`base_device.py`, `arming_devices_coordinator.py`'s `arming_device_device_info`): `DeviceInfo` carries `via_device_id`, the partition's (or the integration service device's) registry id looked up scoped to the owning config entry, and never the deprecated identifier-tuple form; a device whose partition has no registry entry yet comes up unlinked rather than failing to build, and the warning for that is logged once per partition per controller rather than once per entity (every sensor, lock and attribute entity behind the partition takes the path); the partition never links to itself; a device with no partition carries no link; and that `DeviceInfo` is built by keyword, because the stand-in in `ha_stubs.py` is keyword-only like the dataclass Home Assistant 2026.11 made it (a positional mapping took every `BaseDevice` platform down at setup). Nothing about a wrong link errors in production: the device page simply shows no "connected via", or the platform fails at setup. |
-| `test_controller_session.py` | The controller's ownership of its aiohttp session (backlog E108): it creates the session with `auto_cleanup=False` and hands that same object to the library, `stop()` releases it with `detach()` and never `close()` (Home Assistant's sessions share one connector, and closing a session closes it for everyone), and releasing twice detaches once. |
-| `test_config_flow.py` | The GUI config/reconfigure/reauth flow (`config_flow.py`): the happy path (title, unique id, trimmed credentials, default options), the full exception-to-error-key mapping on the user and reconfigure steps (whether an unreachable TELUS reads as "cannot connect" or as a wrong-password accusation), the OTP branches, the reauth/reconfigure merge-not-replace invariant (a reauth that replaced entry data would drop `clip_link_secret` and 401 every clip link already delivered to a phone), the cross-account and duplicate-account aborts, session cleanup per retyped password, the options flow (its handler never assigns the read-only `config_entry` property), and the credential fallback file's mode, atomicity and never-raise contract. |
+| `test_device_links.py` | The device-registry link a paired phone's device carries (`arming_devices_coordinator.py`'s `arming_device_device_info`): `DeviceInfo` carries `via_device_id`, the integration service device's registry id looked up scoped to the owning config entry, and never the deprecated identifier-tuple form; a phone whose service device has no registry entry comes up unlinked rather than failing to build; and that `DeviceInfo` is built by keyword, because the stand-in in `ha_stubs.py` is keyword-only like the dataclass Home Assistant 2026.11 made it. Nothing about a wrong link errors in production: the device page simply shows no "connected via", or the platform fails at setup. The link from a sensor or lock to its partition is the vendored entity base's. |
 | `test_speak_service.py` | `telus_smarthome_alarmdotcom.speak` / `stop_speaking` (`speak_service.py`): registration and removal (and that this stays a service, not an entity), schema validation (message/media_content_id exclusivity), audio-url resolution (http passthrough, TTS render, relative-to-absolute with a clear error when HA has no internal URL), default-target selection (doorbells first, every bridge camera as fallback), the exact POST body and 70 s timeout, the whole status mapping (the 413/504/400 wording is the only way a user learns their clip was too big, played too long or could not be fetched; a 409 busy camera is not an error, or an automation retries into it), and `stop_speaking`'s deliberate 404 tolerance. |
-| `test_bypass_unpair_services.py` | `telus_smarthome_alarmdotcom.bypass_sensors` and `.unpair_arming_device` (`bypass_service.py`, `unpair_service.py`), the two most consequential calls in the integration: every bypass refusal (no sensors, overlap, unknown/foreign/non-sensor entities, mixed accounts, unloaded entry, partition disagreement, unknown partition), both permission gates, the pre-read failure mapping, the exact flat POST body, the write-path status mapping (422/429 + `Retry-After`/404/400/502), the unreadable-2xx-is-success rule (a false failure invites a second write at a live panel) and the delayed 15 s refresh (an immediate one reads the pre-bypass state back and paints the call as a no-op); for unpair, the single-entity schema (a list must not validate), the resolution refusals, the DELETE shape, the 404/429 mapping and that no refresh is spent confirming the deletion. |
+| `test_bypass_unpair_services.py` | `telus_smarthome_alarmdotcom.bypass_sensors` and `.unpair_arming_device` (`bypass_service.py`, `unpair_service.py`), the two most consequential calls in the integration: every bypass refusal (no sensors, overlap, unknown/foreign/non-sensor entities, mixed accounts, unloaded entry, partition disagreement, a sensor no partition lists on an account with several), that the partition posted to is the one the library says lists the sensors, both permission gates, the pre-read failure mapping, the exact flat POST body, the write-path status mapping (422/429 + `Retry-After`/404/400/502), the unreadable-2xx-is-success rule (a false failure invites a second write at a live panel) and the delayed 15 s re-read, asked of the library as one coalesced reconcile by a plain callback (an immediate one reads the pre-bypass state back and paints the call as a no-op); for unpair, the single-entity schema (a list must not validate), the resolution refusals, the DELETE shape, the 404/429 mapping and that no refresh is spent confirming the deletion. The library is a fake built from which partition lists which sensor, as the real one answers. |
 | `test_camera_settings_entities.py` | The bridge-served camera settings plumbing (`camera_settings_coordinator.py`) and the camera-backed entities in `number.py` and `switch.py`: `async_bridge_post`'s status mapping (422/404/429 with the `Retry-After` header and the body fallback), the coordinator's degradation rules (no secret keeps the page, one camera's failure keeps its last entry and never blanks the others, a 404 on both routes is absent-not-empty), the echoed-section fold, the add-as-capability-appears helper, the volume and LED-brightness numbers (gating, device-reported bounds and their fallbacks, 0 is a value, exact write bodies), every switch toggle's support-flag gate and read/write key pair (the chime route reads `indoor_chime_on` but writes `indoor_on`), the indoor-chime unavailability rule, the privacy switch's read-back rule, and platform setup gating. Every failure here is silent: a gate that flips is a switch the camera refuses with a 422, or a slider that quietly never appears. |
 | `test_select_entities.py` | Every select entity (`select.py`): the camera chime type, notification format and live resolution selectors, the per-phone enrolled-partition picker and the panel Bluetooth disarm-window picker -- each selector's label/value mapping and its documented fallback or refusal when the labelled list is lost (a label mapped to the wrong value writes the wrong chime type, partition or resolution to real hardware with a 200 in response), `current_option` honesty, the stale-option race refusal, exact flat write bodies, echo adoption with refresh fallback, the chime-disables-indoor-chime notification (E37), the partition picker's availability gates and its absence on a single-partition account, and `select.py`'s setup gating. |
 | `test_arming_entities.py` | The Bluetooth arming-device and panel Bluetooth plumbing (`arming_devices_coordinator.py`, plus `switch.py`'s disarming and pairing switches), which decide whether a phone walking up to a real house disarms a real alarm and are built to fail CLOSED: `_async_bridge_write`'s full refusal mapping (422 per-route wording, 404, 429 with `Retry-After`, 400, 502, unreadable-2xx-is-success, transport-failure wording that warns the change may have landed), the write helpers' exact URLs and flat bodies with real JSON types, both coordinators' degradation rules (a 404 route drops the data, no secret keeps it, 401/429 are `UpdateFailed`, id-less records are dropped), the echo-fold guards, and each switch's capability gates (the gate, not the value, is the permission) and real-false-vs-unknown split. |
-| `test_binary_sensors.py` | `binary_sensor.py`: the `is_on` mapping across sensor and water-sensor states (None for an undecodable state), that an undecodable state is logged ONCE per episode at INFO naming the device and at DEBUG after that (`is_on` runs at least twice per refresh, so one zone sitting in UNKNOWN wrote the same "sensor None" line thousands of times a day), the stale-state availability guard on both legs (this platform once kept presenting a door's last "closed" as current after TELUS auth died, with nothing indicating staleness), the door/window name classification across languages and the subtype-to-device-class table, and the bridge-connectivity sensor's deliberately inverted availability contract (it stays available while the bridge is down, because an entity that goes unavailable exactly when it should say "off" can never say "off"). `async_setup_entry` is deliberately not covered. |
-| `test_init_lifecycle.py` | The entry lifecycle (`__init__.py`): the auth/transport exception mapping at setup, the clip-link secret's generate-once-never-rotate rule, the view's once-per-HA-run registration, the bridge-down-at-startup tolerance, the whole device-pruning matrix (which has shipped four distinct silent failures: this fork's own bridge and service devices deleted and recreated on every restart, and, after that was fixed by id shape, the bridge cameras and paired phones still deleted on every boot and reload because their ids share the library's `<unit>-<n>` namespace -- the gate is now the library's manufacturer stamps), Skybell virtual-device creation, the partition and service devices registered ahead of the platforms so every `via_device_id` lookup resolves, platform forwarding, service registration, the v1-to-v4 options migrations, unload's pop/stop/unregister ordering, and the device page's Delete hook (`async_remove_config_entry_device`: yes only for a device nothing in the loaded entry still reports, suffixed identifiers compared by their bare Alarm.com id). The websocket monitor's runtime behaviour is deliberately not covered (it needs the real library). |
-| `test_login_error_classification.py` | What a TELUS login failure is allowed to mean (`telus_auth_patch.py`, backlog E101): step 1's explicit credential rejection is the ONLY `AuthenticationFailed`; once the password has been accepted, every later failure (flow completion, SSO landing elsewhere) is `UnexpectedResponse`, so the entry auto-retries instead of sitting dead behind a reauth prompt that re-entering the correct password was never going to fix. Needs the real `pyalarmdotcomajax`, so it skips (explicitly) in the stubbed job and runs in the patch-smoke job. |
-| `test_login_2fa_probe.py` | What the login does with the 2FA-requirements probe's answer (`telus_auth_patch.py`, the step after the SSO handoff), loaded through `ha_stubs.load_real_auth_patch()` with a recording stand-in for the library's server-error handler: a JSON:API error body (the `423` this white-label answers on every login) never reaches that handler -- which logs such a body at ERROR with a traceback before raising, an error line per login and reload for a non-error -- and is one INFO skip line naming the status; a clean body still reaches the handler and is parsed afterwards; a non-JSON body and a connection error still take the skip path rather than failing the login. |
+| `test_binary_sensors.py` | `binary_sensor.py`'s own entity: the bridge-connectivity sensor's deliberately inverted availability contract (it stays available while the bridge is down, because an entity that goes unavailable exactly when it should say "off" can never say "off") and its place on the integration service device. The alarm zone sensors are the vendored platform's and are not covered here. |
 
 **Not covered by these suites**: verify these by reading the code, compiling it,
-and checking Home Assistant's logs, and see `docs/backlog.md` (E66): the
-library-backed platforms `alarm_control_panel.py`, `lock.py`, `light.py`,
-`cover.py` and `climate.py`; `camera.py`'s camera entity (only its loopback
-camera-list coordinator is exercised, by `test_bridge_hold.py`); `button.py`;
-`sensor.py` beyond the stream-health sensors (the auth-health, activity-feed,
-talkdown-metrics and camera diagnostic sensors); `base_device.py` beyond the
-partition link and its once-per-partition warning; `controller.py` beyond its
-session ownership (login, reauth and the websocket monitor); `bridge_client.py`'s
-`bridge_get` and `read_control_secret` (only the hold mixin is pinned);
-`diagnostics.py` and `device_type_langs.py`; the rest of `telus_auth_patch.py`'s
-SSO flow (the identity parse) and both websocket patches, whose only check is
-CI's import-time guard (`check_patch.py`); and, in `__init__.py`, the websocket
-monitor's runtime behaviour.
+and checking Home Assistant's logs, and see `docs/backlog.md` (E66):
+`camera.py`'s camera entity (only its loopback camera-list coordinator is
+exercised, by `test_bridge_hold.py`); `button.py`'s siren buttons; `sensor.py`
+beyond the stream-health sensors (the activity-feed, talkdown-metrics and camera
+diagnostic sensors; the auth-health sensor is covered in `tests/ha/`); and
+`bridge_client.py`'s `bridge_get` and `read_control_secret` (only the hold mixin
+is pinned).
+
+### The Home Assistant suites
+
+`tests/ha/` is a pytest suite that loads the integration into a **real Home
+Assistant**, through Home Assistant's own test plugin. It exists because the
+vendored code cannot be exercised any other way, and because the things this
+project adds around it (a migration over a real entity registry, a config flow
+subclass, an entry setup) are only meaningful against the real thing.
+
+```bash
+python -m pip install "$(grep -E '^homeassistant==' requirements_test.txt)"
+constraints=$(python -c "import homeassistant, os; print(os.path.join(os.path.dirname(homeassistant.__file__), 'package_constraints.txt'))")
+reqs=$(python -c "import json; print(' '.join(json.load(open('custom_components/telus_smarthome_alarmdotcom/manifest.json'))['requirements']))")
+pip install -c "$constraints" -r requirements_test.txt $reqs
+python -m pytest tests/ha
+```
+
+`requirements_test.txt` pins `homeassistant` and `pytest-homeassistant` (Home
+Assistant's own pytest helper) to the **same release**, and lists the packages
+Home Assistant's camera, stream, tts and ffmpeg components import, without
+which the camera platform and the speak service cannot be imported. Everything
+is installed under Home Assistant's package constraints, which is how Home
+Assistant itself installs an integration's requirements: a requirement that
+cannot be met there fails in CI and not on the host. Use the interpreter Home
+Assistant runs (3.14 as of 2026.12). `tests/ha/pytest.ini` loads the plugin and
+puts the repository root on the path.
+
+No suite opens a socket. The Alarm.com side is a mocked hub or a mocked library
+bridge; the camera bridge is patched to be unreachable.
+
+| Suite | What it pins |
+|---|---|
+| `test_migration.py` | The entry migration from a 1.x install, over a real entity registry: the entry reaches 5.2 with `provider: telus` and every data key and option it should keep; `_malfunction` and `_debug` sub-entities keep their entity ids under the new unique ids, per domain; entities with no successor are removed while the bridge-served ones in the same domains stay; a rename never overwrites an existing entity; another entry's entities are untouched; a current entry is left alone; an entry from a newer release is refused; and the config flow writes the same schema version the migration ends at. Missed, none of this fails: the platform creates the entity again and the original is left behind dead. |
+| `test_setup.py` | Entry setup, unload and the device-removal hook (`__init__.py`), with the hub mocked: what the platforms read is wired, the vendored camera session is never opened and the vendored activity tracker never started, the vendored services are not registered; the anchor devices exist before the platforms; the clip-link secret is generated once, kept, and written before the hub signs in; a failure after sign-in releases the hub; rejected credentials start a reauth and a failed connection is retried instead; unload closes the hub and removes the services; a device may be deleted only when nothing reports it. One test sets up and unloads **all fourteen platforms for real** against an empty account, with only the network patched out, and checks the auth-health sensor follows the hub. Also that diagnostics redact what this project stores. |
+| `test_hub.py` | `TelusHub`: the vendored hub unloads this integration's platform list; it signs in to TELUS with the stored token; refresh outcomes become auth health, a refused endpoint is not an auth problem, a dead event connection shows and clears but never hides a needed reauth; a device Alarm.com stopped listing is removed, while one the bridge registered (recognised by its stamp alone, the bridge being down) or currently reports is kept; `async_shutdown()` releases the hub without unloading platforms. |
+| `test_upstream_platform.py` | The fences: every vendored module that runs the orphan cleanup is in the fenced list; every platform either runs its vendored half or is known not to have one; `prepare()` replaces the cleanup with one that removes nothing and refuses a platform whose cleanup or skipped class went missing; entities of features left off are not added. |
+| `test_config_flow.py` | The config and options flows as this integration runs them: a new entry is a TELUS entry keyed by the account email, with trimmed credentials and no provider field; the same account cannot be added twice; each retry releases the previous attempt's session; reauth keeps everything else the entry holds (the clip-link secret above all), signs in with the stored trusted-device token and syncs the bridge; reauth as a different account changes nothing; reconfigure updates in place; an entry with no provider is made TELUS before anything is sent; the options offer one refresh interval with its floor and end in the call settings. |
+| `test_library_patches.py` | The two patches on the vendored library: a refused password is bad credentials, a refusal after the password was accepted or a landing elsewhere is not; ordinary reconnects keep the parent's schedule above a floor, and connections that die at once back off whatever the attempt count. A sync that silently dropped either patch would still import and run. |
+
+**Not covered here:** the vendored platforms' entities against real library
+resources (the hub in these suites is a mock that reports no devices), and the
+parent project's own test suite, which is not run against the vendored copy.
+And nothing here signs in. The TELUS sign-in sequence, the websocket URL form
+and the match between the library's ids and an existing registry were checked
+once against a live account with the library on its own; after a sync that
+touches the library's sign-in or websocket code, that check is repeated by
+hand (backlog E116).
 
 ### Keeping the tests current
 
@@ -222,14 +257,14 @@ catches is the cheapest mistake: a new test that was never added to its file's
 what exposes it (it has happened here). Also clear `__pycache__` around these
 experiments: CPython validates bytecode by size and mtime, so reverting to a
 file of identical size within the same second can silently run the broken
-version's cached module. Both integration suites and
+version's cached module. The integration suites of both tiers and
 `test_camera_session.py` were validated this way, and it has repeatedly found
 tests that only looked strict; it also documents which halves of a condition are
 genuinely load-bearing (in `_classify`, the French *person* needle is redundant
 because `"personne"` contains `"person"`, while the *vehicle* needles are not;
 that is recorded in the test itself so nobody re-derives it).
 
-Two practical notes. A new `test_*.py` in either tests directory is picked up by
+Two practical notes. A new `test_*.py` in any of the three test directories is picked up by
 CI automatically: there is no list to add it to, which is why the tables above
 are the thing that goes stale and has to be updated by hand. And a test asserting on timing needs
 enough margin to survive a loaded CI runner while still failing loudly on the
@@ -241,38 +276,80 @@ far apart over a tight numeric bound that merely looks precise.
 The docs in this folder are written to be shareable: they describe the software generically and use placeholders (`<ha-host>`, `<doorbell-ip>`, `<unit-id>`, `<did>`, `<mac>`, …) instead of any real deployment's IPs, account/device IDs, hostnames, paths, or secrets. Keep new docs to the same standard.
 
 
+## The vendored Alarm.com code
+
+`custom_components/telus_smarthome_alarmdotcom/upstream/` is the parent
+integration `pyalarmdotcom/alarmdotcom` with its embedded library, copied in by
+a script. What it is and how this project's code wraps it is in
+[ha-integration.md](ha-integration.md#vendored-code-and-its-fences); this
+section is the workflow.
+
+**Never edit a file under `upstream/`.** The CI job "Vendored Alarm.com code is
+the sync's output" runs `python tools/sync_upstream.py --check`, which fails
+when a file there differs from the recorded hash, when a file was added or
+removed, when the patch set changed without a re-sync, or when `manifest.json`
+stopped declaring a requirement the vendored code needs. The script uses the
+standard library only.
+
+A change the vendored code needs is a **patch file** in
+`tools/upstream_patches/`, applied by the sync in name order with `git apply`.
+Keep patches few and small, and give each a test in
+`tests/ha/test_library_patches.py` that fails without it: a patch is the one
+kind of change a later sync can lose silently. Anything that can be done from
+outside (a subclass, a wrapper, a replaced module attribute with a check that
+it still exists) is done from outside instead; see the fences.
+
+**Updating to a newer parent release:**
+
+1. Check out the parent repository at the release tag.
+2. `python tools/sync_upstream.py --source <parent checkout>`. It rebuilds
+   `upstream/`, and stops if a patch no longer applies: resolve that by
+   rewriting the patch against the new source (or dropping it, if the parent
+   now does what it did), never by editing the output.
+3. Read the diff of `upstream/VENDORED.md` and of the vendored `manifest.json`.
+   A new requirement there must be added to this integration's `manifest.json`;
+   `--check` fails until it is.
+4. Run both integration tiers. The fences fail loudly when the vendored code
+   moved something they depend on: `RuntimeError` from
+   `upstream_platform.prepare()` when a platform's orphan cleanup or a skipped
+   entity class is gone, `TypeError` at import of `hub.py` when the vendored
+   platform list is no longer a list, and
+   `test_every_vendored_module_that_runs_the_cleanup_is_fenced` when a platform
+   starts running the cleanup that is not in the fenced list.
+5. Read the parent's changes to its entry setup (`upstream/__init__.py`) and its
+   config flow. This integration replaces the first and subclasses the second,
+   so a feature the parent starts there is neither started nor fenced here
+   until someone decides which.
+
 ## Dependency updates (automated)
 
-Upstream versions are surfaced automatically, but applied deliberately -- the
-integration **monkeypatches `pyalarmdotcomajax` internals**, so a blind bump can
-break login. The setup:
+Upstream versions are surfaced automatically, but applied deliberately. The setup:
 
 - **[Renovate](https://docs.renovatebot.com/)** (`renovate.json`) opens update
-  PRs for everything pinned: `pyalarmdotcomajax` (via Renovate's built-in
-  `homeassistant-manifest` manager, which reads the `requirements[]` array in
-  `manifest.json`), the bridge's `requirements.txt`,
-  the Dockerfile base image, and the `MEDIAMTX_VERSION` Dockerfile `ARG` (a
-  custom regex manager against GitHub releases -- the only pin with no built-in
-  equivalent). *Enable it by installing the Renovate GitHub App on the repo* --
-  the config alone does nothing without it. (Dependabot is a zero-install
-  fallback but can't cover the MediaMTX `ARG`.)
+  PRs for everything pinned: the `requirements[]` array in `manifest.json` (via
+  Renovate's built-in `homeassistant-manifest` manager), the bridge's
+  `requirements.txt`, the Dockerfile base image, and the `MEDIAMTX_VERSION`
+  Dockerfile `ARG` (a custom regex manager against GitHub releases -- the only
+  pin with no built-in equivalent). *Enable it by installing the Renovate
+  GitHub App on the repo* -- the config alone does nothing without it.
+  (Dependabot is a zero-install fallback but can't cover the MediaMTX `ARG`.)
+  The vendored code is not something Renovate can update: a new parent release
+  is taken with the sync, above.
 - **Auto-merge policy** (in `renovate.json`): low-risk minor/patch updates
-  auto-merge once CI is green; **high-risk ones (`pyalarmdotcomajax`, `aiortc`,
-  `av`, `mediamtx`, `aiohttp`, `websockets`) and the `python` interpreter/base-image
-  pair never auto-merge** -- they get a `review-required` label.
-- **CI smoke test** (`.github/workflows/ci.yml`) runs on every PR:
-  1. installs the integration requirements and imports `telus_auth_patch.py`,
-     which runs its compatibility guard -- so a `pyalarmdotcomajax` bump that
-     moves an internal the patch depends on **fails the PR loudly** instead of
-     breaking login at runtime;
-  2. installs the bridge `requirements.txt` with `--only-binary :all:`, catching
-     an `aiortc`/`av` bump that has no manylinux wheel (which would otherwise try
-     to build from source in the image).
-
-**When a `pyalarmdotcomajax` bump PR appears:** if CI is red, the guard caught a
-moved internal -- update `_telus_async_login` / the patched attributes in
-`telus_auth_patch.py` to match the new version, then bump. If CI is green, the
-patch still applies, but still skim the upstream changelog before merging.
+  auto-merge once CI is green; **high-risk ones (`aiortc`, `av`, `mediamtx`,
+  `aiohttp`, `websockets`) and the `python` interpreter/base-image pair never
+  auto-merge** -- they get a `review-required` label.
+- **CI** (`.github/workflows/ci.yml`) runs on every PR:
+  1. `vendored-code`: the sync's `--check`, above;
+  2. `integration-ha-tests`: installs Home Assistant, the test requirements and
+     the integration's own requirements under Home Assistant's constraints, and
+     runs `tests/ha` -- so a requirement bump the vendored library cannot live
+     with **fails the PR** instead of breaking sign-in at runtime;
+  3. `integration-tests`: the stub suites;
+  4. `bridge-deps-smoke`: installs the bridge `requirements.txt` with
+     `--only-binary :all:`, catching an `aiortc`/`av` bump that has no manylinux
+     wheel (which would otherwise try to build from source in the image);
+  5. `bridge-import-smoke` and `bridge-tests`.
 
 **Checking the integration against Home Assistant's own rules.** `hassfest`, the
 validator Home Assistant runs on its core integrations, also accepts a custom
@@ -296,21 +373,19 @@ or `after_dependencies`; those are the two things it has caught here.
 
 ## Dependency hardening
 
-A dependency-fragility audit of both trees drove the following changes. The theme:
-this project's integration deliberately monkeypatches a library, so the risk is not
-"a bump fails loudly" but "a bump changes an internal and something breaks quietly."
+A dependency-fragility audit of both trees drove the following. The theme: the
+risk is not "a bump fails loudly" but "a bump changes an internal and something
+breaks quietly."
 
 **Applied:**
 
-- **Compatibility guards on all three monkeypatches.** `telus_auth_patch.py` now also
-  guards the private coroutine it calls, the `pyalarmdotcomajax.const` values it
-  rewrites, and the extension class attribute it overwrites;
-  `telus_ws_heartbeat_patch.py` and `telus_ws_push_patch.py` gained guards of their own
-  (they had none, and both wrap private coroutines). The CI smoke test now imports all
-  three and, because the replaced `async_login` populates ~11 PRIVATE INSTANCE
-  attributes that no class-level check can see, constructs a throwaway controller and
-  asserts each one.
-- **A fourth monkeypatch, on the bridge side: `bridge/aiortc_opus_patch.py`.** It does
+- **The integration reaches into the vendored code at four named places, and
+  each checks that the place still exists.** The orphan-cleanup replacement and
+  the skipped entity classes (`upstream_platform.py`), the platform list
+  (`hub.py`), and the two library patches (`tools/upstream_patches/`, which
+  `git apply` refuses to apply to source they no longer match). None of them
+  can go stale silently across a sync.
+- **A monkeypatch on the bridge side: `bridge/aiortc_opus_patch.py`.** It does
   two things, and neither is optional for downstream audio on this account. First, the
   gateway advertises the audio track as Opus and sends **G.711 mu-law at 8 kHz**, so the
   patch sniffs the first 20 packets of each session with both decoders (aiortc's own
@@ -383,10 +458,11 @@ this project's integration deliberately monkeypatches a library, so the risk is 
   revisit only if the notification-longevity requirement is dropped.
 
 **Still open (low priority):** `pylibsrtp` is pinned though only referenced in a
-commented-out fallback (it arrives transitively via aiortc anyway). (Entity IDs are
-not exposed to a `pyalarmdotcomajax` class rename: `device.__class__.__name__`
-appears only in `base_device.py` log lines; unique IDs come from `device.id_` and
-display names from `device.name` plus each platform's `_device_type_name` literal.)
+commented-out fallback (it arrives transitively via aiortc anyway). (Entity unique ids
+of Alarm.com devices come from the vendored entity base: the resource id, plus
+the sub-entity's display name. A parent release that renames a sub-entity
+therefore renames its unique id; the migration suite pins the two renames an
+existing install depends on.)
 
 
 
@@ -394,10 +470,11 @@ display names from `device.name` plus each platform's `_device_type_name` litera
 (deps, imports, tests) mirror the runtime image (`camera-bridge/Dockerfile`'s
 `FROM python:<ver>-slim`, 3.15); testing on an interpreter the container does not
 run is worse than not testing, so the Dockerfile and those three jobs move in one
-change. The two integration jobs (patch guard, integration tests) mirror the
+change. The three integration jobs (vendored-code check, Home Assistant tests,
+stub tests) mirror the
 interpreter **Home Assistant** runs (3.14 as of 2026.12), because that is where
 integration code executes; they move when Home Assistant does. Renovate reports
-all five jobs and the Dockerfile under the dep name `python` and groups them into
+all six jobs and the Dockerfile under the dep name `python` and groups them into
 a single reviewed PR: take the bridge half and revert the integration jobs in
 that PR. A runtime interpreter bump for a 24/7 service is not auto-merged.
 

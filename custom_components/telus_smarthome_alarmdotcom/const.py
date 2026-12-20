@@ -1,16 +1,20 @@
-"""Const for the Alarmdotcom integration."""
+"""Constants for the TELUS Smart Home integration.
+
+The Alarm.com half of the integration is the vendored parent in `upstream/`,
+which has its own `const.py`. A name that exists in both (the domain, the
+option keys both option flows write) has the same value in both; this file is
+the one the fork's own modules import, so that none of them needs the vendored
+package at import time.
+"""
 
 from __future__ import annotations
 
 import logging
 
 from homeassistant.const import Platform
-from pyalarmdotcomajax import const as libConst
-from pyalarmdotcomajax.devices.sensor import Sensor as libSensor
 
-INTEGRATION_NAME = "Alarm.com"
 DOMAIN = "telus_smarthome_alarmdotcom"
-ISSUE_URL = "https://github.com/pyalarmdotcom/alarmdotcom/issues"
+ISSUE_URL = "https://github.com/Bungeetaco/telus-smart-home/issues"
 STARTUP_MESSAGE = f"""
 ===================================================================
 {DOMAIN}
@@ -20,72 +24,15 @@ If you have any issues with this you need to open an issue here:
 ===================================================================
 """
 
-STATE_MALFUNCTION = "Malfunction"
-
-# The manufacturer stamps on the devices the pyalarmdotcomajax library owns:
-# every entity built on base_device.py and the partition registration in
-# __init__.py stamp ALARM_COM_MANUFACTURER, the virtual device setup creates for
-# each library camera stamps SKYBELL_MANUFACTURER. Setup's prune pass removes a
-# device the library no longer reports ONLY if it carries one of these stamps,
-# because the id alone cannot tell the library's devices from this fork's own:
-# the bridge-served cameras (camera.py) and the paired Bluetooth arming phones
-# (arming_devices_coordinator.py) are registered under the account's Alarm.com
-# device id, in the same `<unit>-<n>` namespace as every sensor and partition,
-# and the library never lists them. Stamp and gate share these constants so
-# they cannot drift apart.
-ALARM_COM_MANUFACTURER = "Alarm.com"
-SKYBELL_MANUFACTURER = "Skybell"
-LIBRARY_DEVICE_MANUFACTURERS = frozenset({ALARM_COM_MANUFACTURER, SKYBELL_MANUFACTURER})
-
-DEBUG_REQ_EVENT = "telus_smarthome_alarmdotcom_debug_request"
-
-KEEP_ALIVE_INTERVAL_SECONDS = 60
-# The REST poll is only the fallback behind the push websocket, but the server
-# closes that websocket ~6 minutes after every connect (token lifetime -- a
-# keepalive ping doesn't prevent it, see telus_ws_heartbeat_patch), so both
-# knobs matter for real-world latency: reconnect fast so push is up ~92% of
-# the time, and poll at 5 minutes so a change landing in the reconnect gap
-# isn't stale for long. Values below 300s for the poll risk Alarm.com
-# rate-limiting a live account.
-CONF_DEFAULT_UPDATE_INTERVAL_SECONDS = 300  # 5 minutes
-CONF_DEFAULT_WEBSOCKET_RECONNECT_TIMEOUT = 30  # seconds
-# Ceiling on the reconnect delay while websocket connects keep FAILING before
-# reaching RUNNING (controller.async_start_websocket_monitor; backlog E106).
-# Every attempt costs a REST token fetch (pyalarmdotcomajax fetches a fresh
-# websocket token per connect) on an account whose edge rate-limits the whole
-# account, and the failures seen live are TCP connect timeouts to
-# webskt.alarm.com that come in streaks (up to 16 an hour, one every ~36 s on
-# the fixed 30 s delay). The delay doubles from the configured reconnect
-# timeout per consecutive failure up to this cap and resets on the first
-# attempt that reaches RUNNING; the ordinary ~6 min server-side drop of a
-# healthy socket (docs/troubleshooting.md) is NOT a failure and keeps the
-# fast fixed delay, so push stays up as much as it did.
-WEBSOCKET_RECONNECT_BACKOFF_MAX_SECONDS = 300
-
-# Bound on the push websocket's TCP+TLS connect phase (backlog E106). The
-# library opens the socket with ws_connect(..., timeout=30), but in aiohttp a
-# float `timeout` on ws_connect sets ONLY the close handshake
-# (ClientWSTimeout.ws_close), never the connect; the connect is governed by the
-# session's ClientTimeout, whose aiohttp default is sock_connect=30. So a
-# stalled connect to webskt.alarm.com -- which happens intermittently and in
-# streaks even while a by-hand connect from the same host is sub-second --
-# burned a full 30 s before failing, turning a brief upstream hiccup into a 30 s
-# blind window and feeding the reconnect backoff up to its 300 s cap (the
-# clustered ConnectionTimeoutErrors E106 recorded, each landing on the same
-# sub-second offset: the 30 s ceiling firing, not jittery latency). A healthy
-# connect is sub-second, so 10 s fails a stall fast and lets a FRESH retry land
-# on a healthy edge within seconds, while staying wide enough not to abandon a
-# merely-slow connect and spend a needless websocket-token fetch (every attempt
-# costs one REST token fetch against the rate-limited edge). Only the connect
-# phase is bounded: a running socket (kept alive by the heartbeat patch) and
-# slow REST responses (the session's unchanged total budget) are unaffected.
-# controller.initialize_lite builds the session's ClientTimeout with this.
-WEBSOCKET_CONNECT_TIMEOUT_SECONDS = 10
-# The session's overall response budget, aiohttp's own default, kept explicit so
-# setting sock_connect above does not drop it to ClientTimeout's unbounded
-# default. Bounds the websocket HANDSHAKE and each REST round trip, not the
-# long-lived running socket (its reads return per message / heartbeat).
-WEBSOCKET_SESSION_TOTAL_TIMEOUT_SECONDS = 300
+# The manufacturer and model stamps this fork's own modules put on the devices
+# they register under an Alarm.com device id: the bridge-served cameras
+# (camera.py) and the paired Bluetooth arming phones
+# (arming_devices_coordinator.py). Those ids are in the same `<unit>-<n>`
+# namespace as every sensor and partition the vendored code owns, so the id
+# cannot say whose device it is. hub.py reads these to refuse to remove one of
+# them when the vendored library reports a resource with the same id deleted.
+BRIDGE_CAMERA_MANUFACTURER = "TELUS Smart Home"
+ARMING_DEVICE_MODEL = "Bluetooth arming device"
 
 LOGGER = logging.getLogger(__package__)
 
@@ -100,8 +47,15 @@ CONF_OTP_METHOD = "otp_method"
 CONF_OTP_METHODS_LIST = "otp_methods_list"
 
 CONF_ARM_CODE = "arm_code"
-CONF_UPDATE_INTERVAL = "update_interval"
-CONF_WEBSOCKET_RECONNECT_TIMEOUT = "ws_reconnect_timeout"
+# How often the vendored hub re-reads every device as a safety net behind the
+# push websocket, in MINUTES. Same key and unit as the vendored const.py.
+CONF_FULL_STATE_POLL_INTERVAL = "full_state_poll_interval"
+DEFAULT_FULL_STATE_POLL_INTERVAL_MINUTES = 5
+# Which provider the vendored sign-in talks to. Every entry of this integration
+# is a TELUS account; the vendored hub reads this key and signs in to
+# Alarm.com itself when it is absent.
+CONF_PROVIDER = "provider"
+PROVIDER_TELUS = "telus"
 CONF_ARM_HOME = "arm_home_options"
 CONF_ARM_AWAY = "arm_away_options"
 CONF_ARM_NIGHT = "arm_night_options"
@@ -131,8 +85,7 @@ CONF_OPTIONS_DEFAULT = {
     CONF_ARM_HOME: [],
     CONF_ARM_AWAY: [],
     CONF_ARM_NIGHT: [],
-    CONF_UPDATE_INTERVAL: CONF_DEFAULT_UPDATE_INTERVAL_SECONDS,
-    CONF_WEBSOCKET_RECONNECT_TIMEOUT: CONF_DEFAULT_WEBSOCKET_RECONNECT_TIMEOUT,
+    CONF_FULL_STATE_POLL_INTERVAL: DEFAULT_FULL_STATE_POLL_INTERVAL_MINUTES,
     CONF_CALL_ENABLED: False,
     CONF_CALL_SIP_SERVER: "",
     CONF_CALL_SIP_ACCOUNT: "",
@@ -141,13 +94,9 @@ CONF_OPTIONS_DEFAULT = {
     CONF_CALL_TARGET: "",
 }
 
-SENSOR_SUBTYPE_BLACKLIST = [
-    libSensor.Subtype.MOBILE_PHONE,  # No purpose
-    libSensor.Subtype.PANEL_IMAGE_SENSOR,  # No support yet
-    libSensor.Subtype.FIXED_PANIC,  # Doesn't support state reporting
-]
-
-DATA_CONTROLLER = "connection"
+# The fork's hub (hub.TelusHub), which is also the vendored AlarmHub the
+# vendored platforms read from config_entry.runtime_data.
+DATA_HUB = "hub"
 # Shared CameraBridgeCoordinator instance -- created once in __init__.py so
 # camera.py and event.py both read the same camera list rather than each
 # polling /control/cameras independently.
@@ -185,10 +134,6 @@ DATA_STREAM_HEALTH_COORDINATOR = "stream_health_coordinator"
 # device and quietly change what every one of those lookups can return.
 DATA_PANEL_BLUETOOTH_COORDINATOR = "panel_bluetooth_coordinator"
 
-ATTRIB_BATTERY_NORMAL = "Normal"
-ATTRIB_BATTERY_LOW = "Low"
-ATTRIB_BATTERY_CRITICAL = "Critical"
-
 PLATFORMS = [
     Platform.ALARM_CONTROL_PANEL,
     Platform.BINARY_SENSOR,
@@ -200,6 +145,7 @@ PLATFORMS = [
     Platform.SWITCH,
     Platform.SELECT,
     Platform.CLIMATE,
+    Platform.VALVE,
     Platform.SENSOR,
     Platform.CAMERA,
     Platform.EVENT,
@@ -551,5 +497,3 @@ ARMING_DEVICES_POLL_INTERVAL_SECONDS = 900  # 15 minutes
 # Infrequent -- these change rarely (a user manually pausing/resuming a
 # recording rule), unlike camera discovery or video events.
 AUTOMATION_RULES_POLL_INTERVAL_SECONDS = 300
-
-DEVICE_STATIC_ATTRIBUTES = [libConst.ATTR_STATE_TEXT, libConst.ATTR_MAC_ADDRESS]

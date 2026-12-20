@@ -40,25 +40,24 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 import voluptuous as vol
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_call_later
-from pyalarmdotcomajax.devices.partition import Partition as libPartition
 
 from .bridge_client import bridge_get, read_control_secret
 from .const import (
     CAMERA_BRIDGE_PARTITION_BYPASS_URL_TEMPLATE,
     CAMERA_BRIDGE_PARTITIONS_URL,
-    DATA_CONTROLLER,
+    DATA_HUB,
     DOMAIN,
     SERVICE_BYPASS_SENSORS,
 )
 
-if TYPE_CHECKING:  # pragma: no cover - typing only, avoids an import cycle at runtime
-    from .controller import AlarmIntegrationController
+if TYPE_CHECKING:  # pragma: no cover - typing only; hub.py imports the vendored package
+    from .hub import TelusHub
 
 # How long to wait before re-reading the sensors after a bypass. Measured, not
 # guessed: against the live panel a bypass was still invisible on the sensor at
@@ -117,8 +116,8 @@ def async_register_bypass_service(hass: HomeAssistant) -> None:
                 f"call ({', '.join(sorted(overlap))})")
 
         registry = er.async_get(hass)
-        controller = _resolve_controller(hass, registry, bypass_entities + unbypass_entities)
-        sensors = _sensor_index(controller)
+        hub = _resolve_hub(hass, registry, bypass_entities + unbypass_entities)
+        sensors = _sensor_index(hub)
         bypass_ids = [
             _resolve_sensor(registry, sensors, entity_id) for entity_id in bypass_entities
         ]
@@ -126,9 +125,9 @@ def async_register_bypass_service(hass: HomeAssistant) -> None:
             _resolve_sensor(registry, sensors, entity_id) for entity_id in unbypass_entities
         ]
 
-        partition_id = _resolve_partition(controller, sensors, bypass_ids + unbypass_ids)
+        partition_id = _resolve_partition(hub, sensors, bypass_ids + unbypass_ids)
         partition = await _async_read_partition(hass, partition_id)
-        _check_gates(controller, partition, partition_id)
+        _check_gates(hub, partition, partition_id)
 
         # Logged BEFORE the write as well as after it. If the POST times out
         # against a bridge that is in fact succeeding, this line is the only
@@ -170,8 +169,9 @@ def async_register_bypass_service(hass: HomeAssistant) -> None:
         # Requested rather than forced, so several calls in an automation
         # coalesce instead of each costing an Alarm.com round trip, and scheduled
         # through the event loop so the service call itself returns promptly.
-        async def _refresh_when_the_panel_has_caught_up(_now=None) -> None:
-            await controller.update_coordinator.async_request_refresh()
+        @callback
+        def _refresh_when_the_panel_has_caught_up(_now=None) -> None:
+            hub.api.request_reconcile("sensor bypass")
 
         async_call_later(hass, _BYPASS_SETTLE_SECONDS,
                          _refresh_when_the_panel_has_caught_up)
@@ -199,9 +199,9 @@ def _dedupe(entity_ids: list[str]) -> list[str]:
     return list(seen)
 
 
-def _resolve_controller(
+def _resolve_hub(
     hass: HomeAssistant, registry: er.EntityRegistry, entity_ids: list[str]
-) -> AlarmIntegrationController:
+) -> TelusHub:
     """Find the one loaded config entry every named entity belongs to.
 
     Every entity must be one of THIS integration's alarm sensors and all of them
@@ -239,30 +239,25 @@ def _resolve_controller(
     store = hass.data.get(DOMAIN, {}).get(entry_ids.pop())
     # store is None while an entry is unloaded (its entities linger in the
     # registry). Nothing to command in that state.
-    controller = (store or {}).get(DATA_CONTROLLER)
-    if controller is None:
+    hub = (store or {}).get(DATA_HUB)
+    if hub is None:
         raise HomeAssistantError(
             "bypass_sensors: the TELUS Smart Home entry for those sensors is not loaded")
-    return controller
+    return hub
 
 
-def _sensor_index(controller: AlarmIntegrationController) -> dict[str, Any]:
-    """Map Alarm.com device id -> library sensor object, for real sensors only.
+def _sensor_index(hub: TelusHub) -> dict[str, Any]:
+    """Map Alarm.com device id -> library sensor resource, for real sensors only.
 
-    Deliberately the same two registries binary_sensor.py builds its "real"
-    sensor entities from, so an entity that exists can always be resolved here
-    and one that can't (an attribute entity, whose unique id is
-    `<device id>_battery`) is rejected rather than having a mangled id posted to
-    a panel. Iterates .values() and keys on device.id_ rather than assuming the
-    library's registries are plain mappings -- .values() is the only access the
-    rest of this integration relies on.
+    Deliberately the same two controllers the vendored binary_sensor platform
+    builds its zone entities from, so an entity that exists can always be
+    resolved here and one that can't (a sub-entity, whose unique id is
+    `<device id>_Malfunction`) is rejected rather than having a mangled id
+    posted to a panel.
     """
     return {
-        device.id_: device
-        for device in (
-            *controller.api.devices.sensors.values(),
-            *controller.api.devices.water_sensors.values(),
-        )
+        resource.id: resource
+        for resource in (*hub.api.sensors, *hub.api.water_sensors)
     }
 
 
@@ -271,8 +266,8 @@ def _resolve_sensor(
 ) -> str:
     """Turn one entity_id into the Alarm.com device id the bridge expects.
 
-    Each entity's unique_id IS the Alarm.com device id (HardwareBaseDevice sets
-    `_attr_unique_id = device.id_` -- see base_device.py), so the entity registry
+    Each zone entity's unique_id IS the Alarm.com device id (the vendored entity
+    base uses the bare resource id for a device's main entity), so the entity registry
     is an exact lookup table and nothing has to be parsed or guessed. An id that
     the library doesn't currently know as a sensor is an error: sending it anyway
     would be a guess aimed at a live alarm panel.
@@ -287,16 +282,15 @@ def _resolve_sensor(
 
 
 def _resolve_partition(
-    controller: AlarmIntegrationController, sensors: dict[str, Any], device_ids: list[str]
+    hub: TelusHub, sensors: dict[str, Any], device_ids: list[str]
 ) -> str:
     """Decide which partition to post to, or refuse.
 
-    The upstream call is per partition, so this must land on exactly one. Sensors
-    carry `partition_id` -- the same value base_device.py uses for its
-    `via_device` link, i.e. the partition DEVICE's Alarm.com id, which is also
-    the alarm panel entity's unique id, so no registry lookup is needed to get
-    it. It is not guaranteed to be populated, though: base_device.py already
-    guards against it being falsy.
+    The upstream call is per partition, so this must land on exactly one. The
+    library knows which partition lists each sensor -- the same lookup the
+    vendored entity base uses for a zone's device link -- and the value is the
+    partition's Alarm.com id, which is also the alarm panel entity's unique id.
+    It is not guaranteed to have an answer: a sensor no partition lists has none.
 
     So: honour it when the named sensors agree; refuse when they disagree; and
     when it is missing, fall back to the account's single partition -- but only
@@ -304,12 +298,12 @@ def _resolve_partition(
     partition). With several partitions and an unattributable sensor there is no
     defensible choice left, so the service refuses rather than picking one.
     """
-    known_partitions = {device.id_ for device in controller.api.devices.partitions.values()}
+    known_partitions = {partition.id for partition in hub.api.partitions}
 
     partition_ids: set[str] = set()
     unattributed: list[str] = []
     for device_id in device_ids:
-        partition_id = getattr(sensors[device_id], "partition_id", None)
+        partition_id = hub.api.partitions.get_device_partition(device_id)
         if partition_id:
             partition_ids.add(str(partition_id))
         else:
@@ -332,10 +326,6 @@ def _resolve_partition(
             "bypass_sensors: could not determine which partition these sensors belong "
             "to, and this account has more than one; refusing to guess")
 
-    if known_partitions and partition_id not in known_partitions:
-        raise HomeAssistantError(
-            f"bypass_sensors: partition {partition_id} is not one of this account's "
-            "partitions")
     return partition_id
 
 
@@ -379,7 +369,7 @@ async def _async_read_partition(hass: HomeAssistant, partition_id: str) -> dict[
 
 
 def _check_gates(
-    controller: AlarmIntegrationController, partition: dict[str, Any], partition_id: str
+    hub: TelusHub, partition: dict[str, Any], partition_id: str
 ) -> None:
     """Refuse locally when the panel's own flags say this cannot work.
 
@@ -388,11 +378,12 @@ def _check_gates(
     the user is told WHICH gate refused, because the bridge collapses both into
     one 422.
 
-    The armed test reads the partition's state from the loaded library object and
-    compares it against the library's own DeviceState enum rather than
-    re-deriving "armed" from the integer the bridge reports -- that integer's
-    meaning is not documented anywhere in this project, and mis-decoding it would
-    turn into a wrong refusal (or a wrong reassurance) about a live alarm.
+    The armed test reads the partition's state from the loaded library resource,
+    as the library's own enum member, rather than re-deriving "armed" from the
+    integer the bridge reports -- that integer's meaning is not documented
+    anywhere in this project, and mis-decoding it would turn into a wrong refusal
+    (or a wrong reassurance) about a live alarm. Anything the library does not
+    decode as DISARMED (armed in any mode, unknown, hidden) refuses.
     """
     if partition.get("has_permission_to_change_state") is False:
         raise HomeAssistantError(
@@ -402,11 +393,11 @@ def _check_gates(
     if partition.get("can_bypass_when_armed") is not False:
         return
 
-    for device in controller.api.devices.partitions.values():
-        if device.id_ != partition_id:
+    for device in hub.api.partitions:
+        if device.id != partition_id:
             continue
-        state = getattr(device, "state", None)
-        if state is not None and state != libPartition.DeviceState.DISARMED:
+        state = getattr(device.attributes, "state", None)
+        if state is not None and getattr(state, "name", None) != "DISARMED":
             raise HomeAssistantError(
                 "bypass_sensors: this panel does not allow bypassing sensors while the "
                 f"partition is armed ({device.name}); disarm it first")

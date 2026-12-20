@@ -19,8 +19,9 @@ host**.
 | **Camera bridge** | `camera-bridge/` | Standalone Docker container | Pulling live video over WebRTC and re-serving it as RTSP; snapshots; clip/event/history/automation lookups; two-way audio (talkdown) |
 
 They are deliberately separate. The integration is a Home Assistant custom
-component (a fork of the community `alarmdotcom` integration built on
-`pyalarmdotcomajax`, with a TELUS SSO monkeypatch applied at import). The bridge
+component: the community `alarmdotcom` integration and its embedded library,
+vendored unmodified under `upstream/` and wrapped by this project's own code,
+which adds the bridge-served features. The bridge
 is a from-scratch Python service in its own container that has **no shared code
 with the integration**: it reimplements the TELUS login independently. See
 [integration.md](ha-integration.md) and [camera-bridge.md](camera-bridge.md) for
@@ -50,18 +51,20 @@ backends**, because no single one exposes everything needed.
 The TELUS-branded website backend (`smarthome-security.telus.com`) is the
 primary backend. It is reached with a cookie-authenticated session established
 through TELUS's SSO/OAuth gateway (a PingFederate IdP) rather than Alarm.com's
-native login form, which is exactly why the stock `alarmdotcom` integration and
-stock Alarm.com camera tooling do not work against a TELUS account. Once
+native login form, which is exactly why a client that only knows Alarm.com's
+own login, stock Alarm.com camera tooling included, does not work against a
+TELUS account. Once
 authenticated, the REST and push-websocket API are identical to Alarm.com's own;
 only the login handshake differs.
 
 Both components authenticate to this backend, each with its own from-scratch
 implementation of the SSO handoff:
 
-- **Integration:** `telus_auth_patch.py` monkeypatches `pyalarmdotcomajax` so
-  `AlarmController.async_login()` performs the TELUS SSO redirect chain (landing
-  on `.../web/api/TokenSso.ashx`) before falling into the library's normal
-  session code. All subsequent REST/websocket calls point at the TELUS host.
+- **Integration:** the vendored library has a TELUS sign-in of its own. A
+  config entry carries `provider: telus`, which makes the library run the
+  My TELUS password flow and the authorization redirect that ends on the TELUS
+  dashboard, instead of Alarm.com's login page. All subsequent REST/websocket
+  calls point at the TELUS host.
 - **Bridge:** `bridge/telus_auth.py` is a separate, dependency-free
   reimplementation of the same OAuth/cookie dance, holding its own `aiohttp`
   session. Every website call the bridge makes on that session goes through
@@ -172,9 +175,9 @@ being reachable. See [credential-sync.md](control-api.md).
 ### State (panel / lock / sensors)
 
 Handled entirely by the integration against the **website backend**. A push
-websocket delivers changes in well under a second; a REST poll (default 300s) is
-only a backstop for events lost during the ~6-minute server-forced socket
-reconnect. See [integration.md](ha-integration.md) and [latency.md](ha-integration.md).
+websocket delivers changes in well under a second; a full refresh (every
+5 minutes by default, and after each reconnect) is only a backstop for events
+lost during the ~6-minute server-forced socket reconnect. See [integration.md](ha-integration.md) and [latency.md](ha-integration.md).
 
 ### Live video
 

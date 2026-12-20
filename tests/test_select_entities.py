@@ -68,7 +68,7 @@ from custom_components.telus_smarthome_alarmdotcom.const import (  # noqa: E402
     DATA_ARMING_DEVICES_COORDINATOR,
     DATA_CAMERA_COORDINATOR,
     DATA_CAMERA_SETTINGS_COORDINATOR,
-    DATA_CONTROLLER,
+    DATA_HUB,
     DATA_PANEL_BLUETOOTH_COORDINATOR,
     DOMAIN,
 )
@@ -412,7 +412,7 @@ async def test_select_platform_setup_gating():
     controller = types.SimpleNamespace(
         api=types.SimpleNamespace(devices=types.SimpleNamespace(cameras={})))
     hass.data[DOMAIN] = {entry.entry_id: {
-        DATA_CONTROLLER: controller,
+        DATA_HUB: controller,
         DATA_CAMERA_COORDINATOR: types.SimpleNamespace(data={CAM: {}}),
     }}
     added = []

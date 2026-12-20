@@ -1,13 +1,9 @@
-"""Alarmdotcom implementation of an HA number.
+"""Numbers, all bridge-served camera settings.
 
-Three unrelated sources of numbers live here: the Skybell configuration options
-that come from pyalarmdotcomajax's device model; the bridge-served camera
-settings -- the speaker/call volume (the volume talkdown actually plays at --
-see docs/backlog.md, E9) and the brightness of the device's
-status LED (E32).
-
-Both bridge-served numbers ride the camera settings coordinator; neither is a
-Skybell configuration option.
+The speaker/call volume (the volume talkdown actually plays at -- see
+docs/backlog.md, E9) and the brightness of the device's status LED (E32). Both
+ride the camera settings coordinator. The vendored Alarm.com integration has
+no number platform.
 """
 
 from __future__ import annotations
@@ -20,14 +16,8 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.entity import Entity
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, DiscoveryInfoType
-from pyalarmdotcomajax.devices.registry import AllDevices_t
-from pyalarmdotcomajax.extensions import ConfigurationOption as libConfigurationOption
-from pyalarmdotcomajax.extensions import (
-    ConfigurationOptionType as libConfigurationOptionType,
-)
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .base_device import ConfigBaseDevice
 from .camera_settings_coordinator import (
     CameraSettingsCoordinator,
     CameraSettingsEntity,
@@ -38,41 +28,21 @@ from .camera_settings_coordinator import (
 from .const import (
     CAMERA_BRIDGE_CAMERA_LED_URL_TEMPLATE,
     CAMERA_BRIDGE_CAMERA_VOLUME_URL_TEMPLATE,
-    DATA_CONTROLLER,
-    DOMAIN,
 )
-from .controller import AlarmIntegrationController
 
 LOGGER = logging.getLogger(__name__)
 
-# TODO: This device contains behavior specific to the Skybell HD. It needs to be made more generic as other devices are supported.
 
 
 async def async_setup_entry(
     hass: core.HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,  # pylint: disable=unused-argument
 ) -> None:
-    """Set up the sensor platform."""
+    """Set up the platform (bridge-backed entities only)."""
 
-    controller: AlarmIntegrationController = hass.data[DOMAIN][config_entry.entry_id][DATA_CONTROLLER]
-
-    for device in controller.api.devices.cameras.values():
-        async_add_entities(
-            ConfigOptionNumber(
-                controller=controller,
-                device=device,
-                config_option=config_option,
-            )
-            for config_option in device.settings.values()
-            if isinstance(config_option, libConfigurationOption)
-            and config_option.option_type is libConfigurationOptionType.BRIGHTNESS
-        )
-
-    # Camera speaker volume, served by the camera-bridge -- unrelated to
-    # pyalarmdotcomajax's device model, so it rides the shared settings
-    # coordinator rather than the controller above.
+    # Camera speaker volume, served by the camera-bridge off the shared
+    # settings coordinator.
     settings_coordinator = await async_get_camera_settings_coordinator(hass, config_entry)
 
     @core.callback
@@ -104,52 +74,6 @@ async def async_setup_entry(
 
     async_add_camera_entities(
         config_entry, settings_coordinator, async_add_entities, _build_led_brightness)
-
-
-class ConfigOptionNumber(ConfigBaseDevice, NumberEntity):  # type: ignore
-    """Integration Number Entity."""
-
-    def __init__(
-        self,
-        controller: AlarmIntegrationController,
-        device: AllDevices_t,
-        config_option: libConfigurationOption,
-    ) -> None:
-        """Pass coordinator to CoordinatorEntity."""
-        super().__init__(controller, device, config_option)
-
-        if self._config_option.value_max:
-            self._attr_native_max_value: float = self._config_option.value_max
-
-        if self._config_option.value_min:
-            self._attr_native_min_value: float = self._config_option.value_min
-
-        if self._config_option.value_max and self._config_option.value_min:
-            self._attr_mode = NumberMode.SLIDER
-        else:
-            self._attr_mode = NumberMode.AUTO
-
-    @property
-    def icon(self) -> str | None:
-        """Return the icon to use in the frontend, if any."""
-        if self._config_option.option_type == libConfigurationOptionType.BRIGHTNESS:
-            return "mdi:brightness-5"
-
-        return super().icon if isinstance(super().icon, str) else None
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the state of the sensor."""
-
-        # `is not None`, not truthiness: a legitimately-stored 0 (e.g. brightness
-        # turned all the way down) is falsy, so the old check reported the entity as
-        # unknown instead of 0 -- and the slider then had no value to render.
-        current_value = self._config_option.current_value
-        return float(current_value) if current_value is not None else None
-
-    async def async_set_native_value(self, value: float) -> None:
-        """Set new value."""
-        await self._device.async_change_setting(self._config_option.slug, int(value))
 
 
 class CameraCallVolumeNumber(CameraSettingsEntity, NumberEntity):

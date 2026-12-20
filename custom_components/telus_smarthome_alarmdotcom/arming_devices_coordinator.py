@@ -79,6 +79,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 # its own use) -- switch.py and camera.py already import it this way.
 from .bridge_client import RateLimitHoldMixin, bridge_get, read_control_secret
 from .const import (
+    ARMING_DEVICE_MODEL,
     ARMING_DEVICES_POLL_INTERVAL_SECONDS,
     CAMERA_BRIDGE_ARMING_DEVICE_DISARMING_URL_TEMPLATE,
     CAMERA_BRIDGE_ARMING_DEVICE_PARTITION_URL_TEMPLATE,
@@ -194,8 +195,8 @@ class ArmingDevicesCoordinator(RateLimitHoldMixin, DataUpdateCoordinator[dict[st
         """Do the first refresh without ever being able to abort platform setup.
 
         Returns None. Identical in intent to the camera settings coordinator's
-        method of the same name: the switch platform also carries the Skybell
-        chime switches and the automation rule switches, none of which have
+        method of the same name: the switch platform also carries the camera
+        setting switches and the automation rule switches, none of which have
         anything to do with this route, so a bridge that is down (or older than
         it) must not take them down too. The devices simply appear on a later
         poll.
@@ -385,8 +386,8 @@ class PanelBluetoothCoordinator(RateLimitHoldMixin, DataUpdateCoordinator[dict[s
         """Do the first refresh without ever being able to abort platform setup.
 
         Returns None. Same contract as the arming devices coordinator's method of
-        the same name: the switch and number platforms carry Skybell config
-        entities and camera controls that have nothing to do with this route, so
+        the same name: the switch and number platforms carry camera controls and
+        automation rule switches that have nothing to do with this route, so
         a bridge that is down (or older than it) must not take them down too.
         """
         try:
@@ -480,7 +481,7 @@ def arming_device_device_info(
     Its OWN device, not a camera's and not the integration service device. A
     paired phone is a real thing the panel knows about, with an alarm.com device
     id in the same namespace as every other device here, so it is registered the
-    way camera.py and base_device.py register theirs: identified by that id,
+    way camera.py and the vendored platforms register theirs: identified by that id,
     named by what the account calls it. Hanging these off the service device
     instead (as the automation rule switches do, having no device of their own to
     name) would pile one entity per household phone onto a single "TELUS Smart
@@ -513,7 +514,7 @@ def arming_device_device_info(
     fields: dict[str, Any] = {
         "identifiers": {(DOMAIN, device_id)},
         "name": (coordinator.data or {}).get(device_id, {}).get("description") or device_id,
-        "model": "Bluetooth arming device",
+        "model": ARMING_DEVICE_MODEL,
     }
     service_identifier = (DOMAIN, f"{config_entry.entry_id}_integration")
     try:

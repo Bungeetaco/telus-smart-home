@@ -1,8 +1,23 @@
-"""Config flow to configure Alarmdotcom."""
+"""Config and options flows: the vendored ones, with what a TELUS install needs.
+
+Signing in, the verification-code steps and the arming options are the
+vendored flow (`upstream/config_flow.py`). This module subclasses it, and
+never edits it, to:
+
+- always sign in to TELUS. The vendored flow offers a provider choice and
+  defaults to Alarm.com; this integration has one provider.
+- identify an entry by the account's email, as every existing entry of this
+  integration already is, and refuse a reauth that would repoint an entry at a
+  different account.
+- keep the entry's other data across a reauth. The vendored flow replaces the
+  entry's data with the three credential keys, which would drop the clip-link
+  signing secret and invalidate every clip link already delivered to a phone.
+- push changed credentials to the camera bridge, which signs in on its own.
+- release the session each sign-in attempt opens.
+- offer a reconfigure step, and the doorbell call settings in the options.
+"""
 
 from __future__ import annotations
-
-from . import telus_auth_patch  # noqa: F401  (applies TELUS SSO monkeypatch on import)
 
 import asyncio
 import contextlib
@@ -11,67 +26,49 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
-from homeassistant.const import CONF_PASSWORD, CONF_UNIT_OF_MEASUREMENT, CONF_USERNAME
-from homeassistant.data_entry_flow import FlowResult
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.helpers import config_validation as cv
+from homeassistant.config_entries import ConfigFlowResult
+from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
+from homeassistant.data_entry_flow import AbortFlow, FlowResultType
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.selector import (
-    SelectSelector,
-    SelectSelectorConfig,
-    SelectSelectorMode,
-    TextSelector,
-    TextSelectorConfig,
-    TextSelectorType,
-)
-from pyalarmdotcomajax.const import OtpType
-from pyalarmdotcomajax.exceptions import AlarmdotcomException, OtpRequired
-from pyalarmdotcomajax.exceptions import AuthenticationFailed as libAuthenticationFailed
-from pyalarmdotcomajax.exceptions import (
-    ConfigureTwoFactorAuthentication as libConfigureTwoFactorAuthentication,
-)
-from pyalarmdotcomajax.exceptions import (
-    UnexpectedResponse as libUnexpectedResponse,
-)
-
+from homeassistant.helpers.typing import Undefined
 from homeassistant.util import dt as dt_util
+
+# The vendored package must be imported before its config_flow module: its
+# __init__ is what makes the embedded library importable.
+from . import upstream  # noqa: F401  isort: skip
+from .upstream import config_flow as upstream_flow  # isort: skip
 
 from .const import (
     CAMERA_BRIDGE_CONTROL_BASE,
     CAMERA_BRIDGE_CONTROL_URL,
     CAMERA_BRIDGE_SHARE_DIR,
     CONF_2FA_COOKIE,
-    CONF_ARM_AWAY,
-    CONF_ARM_CODE,
-    CONF_ARM_HOME,
-    CONF_ARM_MODE_OPTIONS,
-    CONF_ARM_NIGHT,
-    CONF_DEFAULT_UPDATE_INTERVAL_SECONDS,
-    CONF_DEFAULT_WEBSOCKET_RECONNECT_TIMEOUT,
     CONF_CALL_DID,
     CONF_CALL_ENABLED,
     CONF_CALL_SIP_ACCOUNT,
     CONF_CALL_SIP_PASSWORD,
     CONF_CALL_SIP_SERVER,
     CONF_CALL_TARGET,
+    CONF_FULL_STATE_POLL_INTERVAL,
     CONF_OPTIONS_DEFAULT,
-    CONF_OTP,
-    CONF_OTP_METHOD,
-    CONF_OTP_METHODS_LIST,
-    CONF_UPDATE_INTERVAL,
-    CONF_WEBSOCKET_RECONNECT_TIMEOUT,
+    CONF_PROVIDER,
     DOMAIN,
+    PROVIDER_TELUS,
 )
-from .controller import AlarmIntegrationController
 
 LOGGER = logging.getLogger(__name__)
-LegacyArmingOptions = Literal["home", "away", "true", "false"]
+
+# Must equal ENTRY_VERSION / ENTRY_MINOR_VERSION in __init__.py: the schema a
+# new entry is written with is the schema the migration brings old ones to.
+FLOW_VERSION = 5
+FLOW_MINOR_VERSION = 2
 
 
 def _sync_write_call_settings(payload: dict) -> str | None:
@@ -145,290 +142,154 @@ def _sync_write_fallback_and_read_secret(payload: dict) -> str | None:
         return None
 
 
-class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
-    """Handle a Alarmdotcom config flow."""
+class TelusFlowHandler(upstream_flow.ADCFlowHandler, domain=DOMAIN):
+    """The vendored config flow, for a TELUS account."""
 
-    VERSION = 4
-
-    def __init__(self) -> None:
-        """Initialize the Alarmdotcom flow."""
-        self.config: dict = {}
-        self.system_id: str | None = None
-        self.sensor_data: dict | None = {}
-        self._config_title: str | None = None
-        self._controller: AlarmIntegrationController
-        self._existing_entry: config_entries.ConfigEntry | None = None
-        self._success_abort_reason: str = "reauth_successful"
-        self._enabled_otp_methods: list[OtpType] = []
-
-        self._force_generic_name: bool = False
-
-        self.otp_method: OtpType | None = None
+    # The vendored class registered itself for this domain when its module was
+    # imported; this subclass, declared for the same domain afterwards, replaces
+    # that registration. Home Assistant instantiates this one.
+    VERSION = FLOW_VERSION
+    MINOR_VERSION = FLOW_MINOR_VERSION
 
     @staticmethod
-    def async_get_options_flow(
-        config_entry: config_entries.ConfigEntry,
-    ) -> ADCOptionsFlowHandler:
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> TelusOptionsFlowHandler:
         """Tell Home Assistant that this integration supports configuration options."""
-        return ADCOptionsFlowHandler(config_entry)
+        return TelusOptionsFlowHandler(config_entry)
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Gather configuration data when flow is initiated via the user interface."""
-        errors = {}
+    # ------------------------------------------------------------------ #
+    # Signing in
+    # ------------------------------------------------------------------ #
 
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None, *, setup_error: str | None = None
+    ) -> ConfigFlowResult:
+        """Ask for the TELUS credentials and sign in with them."""
         if user_input is not None:
-            username, password = self._normalize_creds(user_input)
-            self.config = {
-                CONF_USERNAME: username,
-                CONF_PASSWORD: password,
-                CONF_2FA_COOKIE: user_input.get(CONF_2FA_COOKIE),
+            # Each attempt builds a new library session. Release the previous
+            # attempt's before it is replaced, or every retyped password leaves
+            # one behind.
+            await self._async_close_bridge()
+            user_input = {
+                **user_input,
+                # A pasted trailing newline or space is otherwise a silent
+                # "wrong password".
+                CONF_USERNAME: str(user_input[CONF_USERNAME]).strip(),
+                CONF_PASSWORD: str(user_input[CONF_PASSWORD]).strip(),
+                CONF_PROVIDER: PROVIDER_TELUS,
             }
 
-            LOGGER.debug("Logging in to Alarm.com...")
-
-            # Release the session from any previous attempt in this same flow (a
-            # mistyped password, say) before replacing the controller.
-            await self._async_close_controller()
-            self._controller = AlarmIntegrationController(self.hass, self.config)
-
-            async with asyncio.timeout(60):
-                try:
-                    await self._controller.initialize_lite(
-                        username=self.config[CONF_USERNAME],
-                        password=self.config[CONF_PASSWORD],
-                        twofactorcookie=self.config[CONF_2FA_COOKIE],
+            existing = self._existing_entry
+            if existing is not None:
+                # The vendored flow takes the provider of an existing entry from
+                # its stored data and signs in to Alarm.com itself when the key
+                # is absent. The entry migration always writes it; should an
+                # entry lack it all the same, it is written before anything is
+                # sent, so TELUS credentials never go to another sign-in page.
+                if existing.data.get(CONF_PROVIDER) != PROVIDER_TELUS:
+                    LOGGER.warning("Existing entry has no provider recorded; recording TELUS before signing in.")
+                    self.hass.config_entries.async_update_entry(
+                        existing, data={**existing.data, CONF_PROVIDER: PROVIDER_TELUS}
                     )
+                # Sign in with the trusted-device token the entry already holds.
+                # The vendored flow starts every reauthentication without it,
+                # which asks an account with two-step verification for a new
+                # code although its device is still trusted.
+                if not user_input.get(CONF_2FA_COOKIE) and existing.data.get(CONF_2FA_COOKIE):
+                    user_input[CONF_2FA_COOKIE] = existing.data[CONF_2FA_COOKIE]
 
-                except OtpRequired as exc:
-                    LOGGER.debug("OTP code required.")
-                    self._enabled_otp_methods = exc.enabled_2fa_methods
-                    return await self.async_step_otp_select_method()
+        result = await super().async_step_user(user_input, setup_error=setup_error)
 
-                except libConfigureTwoFactorAuthentication:
-                    return self.async_abort(reason="must_enable_2fa")
+        if result.get("type") is FlowResultType.FORM and result.get("step_id") == "user":
+            result = {**result, "data_schema": _without_provider(result.get("data_schema"))}
+        return result
 
-                except (
-                    TimeoutError,
-                    aiohttp.ClientError,
-                    asyncio.exceptions.CancelledError,
-                    # initialize_lite already converts the network-level errors above
-                    # into ConfigEntryNotReady for its setup-path caller, so by the
-                    # time they reach here they are no longer any of those types --
-                    # without this, "cannot_connect" was unreachable and a plain
-                    # unreachable-TELUS became the generic "unknown" error instead.
-                    ConfigEntryNotReady,
-                ):
-                    LOGGER.warning("%s: user login failed to contact Alarm.com.", __name__)
-                    errors["base"] = "cannot_connect"
+    async def async_set_unique_id(self, unique_id: str | None = None, *, raise_on_progress: bool = True) -> Any:
+        """Identify the entry by the account's email instead of the system id.
 
-                except libUnexpectedResponse:
-                    LOGGER.warning(
-                        "%s: TELUS SSO handoff returned an unexpected response (likely a TELUS-side change,"
-                        " not a bad password).",
-                        __name__,
-                    )
-                    errors["base"] = "telus_sso_error"
-
-                except ConfigEntryAuthFailed:
-                    LOGGER.warning("%s: user login failed with AuthenticationFailed exception.", __name__)
-                    errors["base"] = "invalid_auth"
-
-                except AlarmdotcomException:
-                    LOGGER.exception("Got error while initializing Alarm.com.")
-                    errors["base"] = "unknown"
-                else:
-                    return await self.async_step_final()
-
-        creds_schema = vol.Schema(
-            {
-                vol.Required(CONF_USERNAME): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.TEXT, autocomplete="username")
-                ),
-                vol.Required(CONF_PASSWORD): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="current-password")
-                ),
-            }
-        )
-
-        return self.async_show_form(step_id="user", data_schema=creds_schema, errors=errors, last_step=False)
-
-    async def async_step_otp_select_method(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Select OTP method when integration configured through UI."""
-        errors = {}
-
-        if user_input is not None:
-            self.otp_method = OtpType(
-                {otp_type.name: otp_type.value for otp_type in OtpType}.get(user_input[CONF_OTP_METHOD])
-            )
-            if self.otp_method in (OtpType.email, OtpType.sms):
-                # Ask Alarm.com to send OTP if selected method is EMAIL or SMS.
-                LOGGER.debug(f"Requesting One-Time Password via {self.otp_method.name}...")
-                await self._controller.api.async_request_otp(self.otp_method)
-
-            return await self.async_step_otp_submit()
-
-        try:
-            # Get list of enabled OTP methods.
-            if len(self._enabled_otp_methods) == 1 and self._enabled_otp_methods[0] == OtpType.app:
-                # If APP is the only enabled OTP method, use it without prompting user.
-                self.otp_method = OtpType.app
-                LOGGER.debug(f"Using {self.otp_method.name} for One-Time Password.")
-                return await self.async_step_otp_submit()
-
-        except (TimeoutError, aiohttp.ClientError, libUnexpectedResponse):
-            LOGGER.exception(
-                "%s: OTP submission failed connection exception.",
-                __name__,
-            )
-            errors["base"] = "cannot_connect"
-
-        otp_method_schema = vol.Schema(
-            {
-                vol.Required(CONF_OTP_METHOD, default=self._enabled_otp_methods[0].name): SelectSelector(
-                    SelectSelectorConfig(
-                        options=[otp_type.name for otp_type in self._enabled_otp_methods],
-                        mode=SelectSelectorMode.DROPDOWN,
-                        translation_key=CONF_OTP_METHODS_LIST,
-                    )
-                ),
-            }
-        )
-
-        return self.async_show_form(
-            step_id="otp_select_method", data_schema=otp_method_schema, errors=errors, last_step=False
-        )
-
-    async def async_step_otp_submit(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Gather OTP when integration configured through UI."""
-        errors = {}
-        if user_input is not None:
-            if not self.otp_method:
-                raise AttributeError("OTP method not set.")
-
-            try:
-                await self._controller.api.async_submit_otp(
-                    method=self.otp_method,
-                    code=user_input[CONF_OTP],
-                    device_name=f"Home Assistant ({self.hass.config.location_name})",
-                )
-
-                if cookie := self._controller.api.two_factor_cookie:
-                    self.config[CONF_2FA_COOKIE] = cookie
-                else:
-                    raise libAuthenticationFailed("OTP submission failed. Two-factor cookie not found.")
-
-            # AttributeError raised if api has not been initialized.
-            except (TimeoutError, AttributeError, libUnexpectedResponse, aiohttp.ClientError):
-                LOGGER.exception(
-                    "%s: OTP submission failed with CannotConnect exception.",
-                    __name__,
-                )
-                errors["base"] = "cannot_connect"
-
-            except libAuthenticationFailed:
-                LOGGER.exception(
-                    "%s: Incorrect OTP code entered.",
-                    __name__,
-                )
-                errors["base"] = "invalid_otp"
-
-            else:
-                return await self.async_step_final()
-
-        creds_schema = vol.Schema(
-            {
-                vol.Required(CONF_OTP): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.TEXT, autocomplete="one-time-code")
-                ),
-            }
-        )
-
-        return self.async_show_form(step_id="otp_submit", data_schema=creds_schema, errors=errors, last_step=True)
-
-    async def async_step_final(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Create configuration entry using entered data."""
-
-        self._config_title = (
-            "Alarm.com"
-            if self._force_generic_name
-            else f"{self._controller.provider_name}:{self._controller.user_email}"
-        )
-
-        # Unique ID is the TELUS/Alarm.com account email. This prevents the
-        # same account from being onboarded twice (duplicate device/entity
-        # trees), and -- for reauth/reconfigure -- guards against a mistyped
-        # or wrong-account credential swap silently repointing an existing
-        # entry at a different TELUS account.
-        await self.async_set_unique_id(self._controller.user_email)
-
-        if self._existing_entry:
-            # Entries created before this unique_id migration have no
-            # unique_id yet -- only enforce the account-match guard once the
-            # entry actually has one (stamped below via
-            # async_update_reload_and_abort's unique_id= kwarg), so the
-            # first reauth/reconfigure after upgrading doesn't spuriously
-            # abort as a cross-account "mismatch".
-            if self._existing_entry.unique_id is not None:
-                self._abort_if_unique_id_mismatch()
-
-            LOGGER.debug("Existing entry found; updating in place (%s).", self._success_abort_reason)
-
-            await self._async_sync_bridge_credentials()
-            # The entry is served by a controller async_setup_entry creates for
-            # itself; this flow's own is finished with.
-            await self._async_close_controller()
-
-            # data_updates=, NOT data=. `data=` REPLACES entry data wholesale;
-            # self.config carries only the three credential keys, so a reauth or
-            # reconfigure would drop clip_link_secret (and any other non-credential
-            # data key). async_setup_entry then regenerates a fresh secret, and
-            # every clip link already delivered to a phone 401s permanently -- the
-            # exact never-rotate invariant clip_view.py depends on. data_updates
-            # merges into the existing data, preserving the secret. (HA reauth is
-            # user-completed, but the moment they ever do one, links die silently.)
-            return self.async_update_reload_and_abort(
-                self._existing_entry,
-                unique_id=self.unique_id,
-                title=self._config_title,
-                data_updates=self.config,
-                reason=self._success_abort_reason,
-            )
-
-        self._abort_if_unique_id_configured(error="already_configured_account")
-
-        await self._async_close_controller()
-
-        # Named async_ but doesn't require await!
-        return self.async_create_entry(title=self._config_title, data=self.config, options=CONF_OPTIONS_DEFAULT)
-
-    async def _async_close_controller(self) -> None:
-        """Close the session belonging to a controller this flow created.
-
-        Every login attempt builds a throwaway AlarmIntegrationController, and
-        initialize_lite gives each one its own aiohttp session (correctly -- the SSO
-        handshake needs an isolated cookie jar). Without this each retyped password,
-        each reauth and each reconfigure left one behind. The controller that
-        actually serves the entry is a different one, created later by
-        async_setup_entry, so releasing this one is always safe. It is released
-        (`detach()`), not closed: the session sits on Home Assistant's shared
-        connector, and closing it would close that connector for everyone
-        (backlog E108).
+        The vendored flow passes the Alarm.com system id. Every existing entry of
+        this integration is keyed by the account email, and the duplicate and
+        wrong-account checks below compare against that.
         """
-        controller = getattr(self, "_controller", None)
-        if controller is None:
+        email = None
+        if self.bridge is not None:
+            email = getattr(self.bridge.auth_controller, "user_email", None)
+        return await super().async_set_unique_id(email or unique_id, raise_on_progress=raise_on_progress)
+
+    @callback
+    def async_update_and_abort(  # type: ignore[override]
+        self,
+        entry: config_entries.ConfigEntry,
+        *,
+        data: Any = Undefined,
+        data_updates: Any = Undefined,
+        unique_id: Any = Undefined,
+        **kwargs: Any,
+    ) -> ConfigFlowResult:
+        """Update the entry after a reauth or reconfigure, without losing data.
+
+        `data=` REPLACES the entry's data wholesale, and the vendored flow passes
+        it only the credential keys, so the clip-link secret (and any other key
+        this fork stores) would be dropped; setup would then generate a fresh
+        secret and every clip link already delivered to a phone would stop
+        working for good. `data_updates=` merges instead.
+
+        An entry that already has a unique id (the account email) must be
+        reauthenticated as the same account: a mistyped username that happens to
+        be a valid different account would otherwise silently repoint the entry,
+        and its devices, at someone else's system.
+        """
+        if entry.unique_id is not None and self.unique_id is not None and entry.unique_id != self.unique_id:
+            return self.async_abort(reason="unique_id_mismatch")
+
+        if data is not Undefined:
+            data_updates = {**(data_updates if data_updates is not Undefined else {}), **data}
+            data = Undefined
+        if entry.unique_id is None and self.unique_id is not None and unique_id is Undefined:
+            # An entry from before entries had a unique id: stamp it now.
+            unique_id = self.unique_id
+
+        return super().async_update_and_abort(
+            entry, data=data, data_updates=data_updates, unique_id=unique_id, **kwargs
+        )
+
+    async def async_step_final(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Finish the vendored flow, then do what this integration adds."""
+        updating = self._existing_entry is not None
+        try:
+            result = await super().async_step_final(user_input)
+        except AbortFlow:
+            # The account is already configured: the flow ends here, by exception.
+            await self._async_close_bridge()
+            raise
+
+        finished = result.get("type") in (FlowResultType.ABORT, FlowResultType.CREATE_ENTRY)
+        if (
+            updating
+            and result.get("type") is FlowResultType.ABORT
+            and result.get("reason") in ("reauth_successful", "reconfigure_successful")
+        ):
+            # Only after TELUS accepted the credentials and the entry was
+            # updated: the bridge must never be handed a password that did not
+            # work, and a wrong-account abort must not reach it either.
+            await self._async_sync_bridge_credentials()
+        if finished:
+            await self._async_close_bridge()
+        return result
+
+    async def _async_close_bridge(self) -> None:
+        """Release the session belonging to the library bridge this flow created.
+
+        The bridge that serves the entry is a different one, created by entry
+        setup, so releasing this one is always safe. The library detaches a
+        session it got from Home Assistant's factory instead of closing it: the
+        session sits on the shared connector, and closing that would close it
+        for everyone (backlog E108).
+        """
+        bridge = self.bridge
+        if bridge is None:
             return
         with contextlib.suppress(Exception):
-            controller.release_websession()
-        self._controller = None  # type: ignore[assignment]
-
-    @staticmethod
-    def _normalize_creds(user_input: dict[str, Any]) -> tuple[str, str]:
-        """Trim whitespace from submitted username/password.
-
-        Guards against a silent "wrong password" caused by a pasted trailing
-        newline or leading/trailing space.
-        """
-        return user_input[CONF_USERNAME].strip(), user_input[CONF_PASSWORD].strip()
+            await bridge.close()
 
     async def _async_sync_bridge_credentials(self) -> None:
         """Push updated credentials to the camera bridge; write a fallback file either way.
@@ -456,8 +317,8 @@ class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
         # Shared session, not async_create_clientsession: a created session lives
         # until HA shuts down, so making a fresh one for every credential push leaked
         # one session (and its connector/sockets) per reconfigure/reauth. Nothing
-        # about this request needs an isolated cookie jar -- unlike the SSO login in
-        # controller.initialize_lite, which does and correctly creates its own.
+        # about this request needs an isolated cookie jar -- unlike the sign-in
+        # itself, which does and gets its own from the vendored flow.
         session = async_get_clientsession(self.hass)
         try:
             async with asyncio.timeout(5):
@@ -481,209 +342,62 @@ class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
                 CAMERA_BRIDGE_CONTROL_URL,
             )
 
-    # #
-    # Reauthentication Steps
-    # #
+    # ------------------------------------------------------------------ #
+    # Reconfigure
+    # ------------------------------------------------------------------ #
 
-    async def async_step_reauth(self, entry_data: dict[str, Any]) -> FlowResult:
-        """Perform reauth upon an API authentication error."""
-        LOGGER.debug("Reauthenticating.")
-        self._existing_entry = self._get_reauth_entry()
-        self._success_abort_reason = "reauth_successful"
-        return await self.async_step_reauth_confirm()
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Change the username or password in place, without removing the entry.
 
-    async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Dialog that informs the user that reauth is required."""
-        if user_input is None:
-            return self.async_show_form(
-                step_id="reauth_confirm",
-                data_schema=vol.Schema({}),
-            )
-        return await self.async_step_user()
-
-    # #
-    # Reconfiguration Step
-    # #
-
-    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """Let the user update username/password in place, without deleting/recreating the entry.
-
-        Reachable from Settings > Devices & Services > (integration card) > the
-        three-dot menu > Reconfigure. Entities/devices are preserved because this
-        updates the existing config entry rather than creating a new one.
+        The same sign-in as a new setup, applied to the existing entry: its
+        devices, entities and options are untouched, and the result is reported
+        as a successful reconfigure.
         """
-        errors: dict[str, str] = {}
         self._existing_entry = self._get_reconfigure_entry()
-        self._success_abort_reason = "reconfigure_successful"
+        return await self.async_step_user(user_input)
 
+
+def _without_provider(schema: Any) -> Any:
+    """Drop the provider field from the vendored credentials form."""
+    if schema is None or not hasattr(schema, "schema"):
+        return schema
+    return vol.Schema({key: value for key, value in schema.schema.items() if str(key) != CONF_PROVIDER})
+
+
+class TelusOptionsFlowHandler(upstream_flow.ADCOptionsFlowHandler):
+    """The vendored options flow, ending in this integration's own steps.
+
+    The arm code and the arming-mode steps are the vendored ones. The vendored
+    last step offers four settings, three of which configure vendored features
+    this integration does not run (its activity poll and its browser-side
+    cameras); it is replaced by one that offers the fourth, and the flow then
+    continues to the doorbell call settings.
+    """
+
+    async def async_step_polling(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """How often every device is re-read as a safety net behind live updates."""
         if user_input is not None:
-            username, password = self._normalize_creds(user_input)
-            self.config = {CONF_USERNAME: username, CONF_PASSWORD: password, CONF_2FA_COOKIE: None}
-
-            LOGGER.debug("Reconfigure: logging in to Alarm.com with updated credentials...")
-
-            # Release the session from any previous attempt in this same flow (a
-            # mistyped password, say) before replacing the controller.
-            await self._async_close_controller()
-            self._controller = AlarmIntegrationController(self.hass, self.config)
-
-            async with asyncio.timeout(60):
-                try:
-                    await self._controller.initialize_lite(username=username, password=password, twofactorcookie=None)
-
-                except OtpRequired as exc:
-                    LOGGER.debug("OTP code required.")
-                    self._enabled_otp_methods = exc.enabled_2fa_methods
-                    return await self.async_step_otp_select_method()
-
-                except libConfigureTwoFactorAuthentication:
-                    return self.async_abort(reason="must_enable_2fa")
-
-                except (
-                    TimeoutError,
-                    aiohttp.ClientError,
-                    asyncio.exceptions.CancelledError,
-                    # initialize_lite already converts the network-level errors above
-                    # into ConfigEntryNotReady for its setup-path caller, so by the
-                    # time they reach here they are no longer any of those types --
-                    # without this, "cannot_connect" was unreachable and a plain
-                    # unreachable-TELUS became the generic "unknown" error instead.
-                    ConfigEntryNotReady,
-                ):
-                    LOGGER.warning("Reconfigure: could not reach Alarm.com/TELUS.")
-                    errors["base"] = "cannot_connect"
-
-                except libUnexpectedResponse:
-                    LOGGER.warning(
-                        "Reconfigure: TELUS SSO handoff returned an unexpected response (likely a TELUS-side"
-                        " change, not a bad password)."
-                    )
-                    errors["base"] = "telus_sso_error"
-
-                except ConfigEntryAuthFailed:
-                    LOGGER.warning("Reconfigure: credentials rejected.")
-                    errors["base"] = "invalid_auth"
-
-                except AlarmdotcomException:
-                    LOGGER.exception("Reconfigure: unexpected error.")
-                    errors["base"] = "unknown"
-                else:
-                    return await self.async_step_final()
-
-        schema = vol.Schema(
-            {
-                vol.Required(
-                    CONF_USERNAME, default=self._existing_entry.data.get(CONF_USERNAME, "")
-                ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT, autocomplete="username")),
-                # Password is intentionally never pre-filled.
-                vol.Required(CONF_PASSWORD): TextSelector(
-                    TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="current-password")
-                ),
-            }
-        )
-
-        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)
-
-
-class ADCOptionsFlowHandler(config_entries.OptionsFlow):  # type: ignore
-    """Handle option configuration via Integrations page."""
-
-    def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
-        """Initialize options flow.
-
-        Deliberately does NOT set self.config_entry: recent HA core versions
-        made OptionsFlow.config_entry a read-only property, populated
-        automatically by the flow manager. Assigning to it here raises
-        AttributeError ("property ... has no setter") -- confirmed live, this
-        broke the options flow (gear icon) entirely until fixed. The
-        `config_entry` parameter itself is still used below/by the framework;
-        only the manual self-assignment was the problem.
-        """
-        self.options = dict(config_entry.options)
-
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """First screen for configuration options. Sets arming code."""
-        errors: dict = {}
-
-        if user_input is not None:
-            if user_input.get(CONF_ARM_CODE) == "CLEAR!":
-                user_input[CONF_ARM_CODE] = ""
-            self.options.update(user_input)
-            return await self.async_step_modes()
-
-        schema = vol.Schema(
-            {
-                vol.Optional(
-                    CONF_ARM_CODE,
-                    default=("" if not (arm_code_raw := self.options.get(CONF_ARM_CODE)) else arm_code_raw),
-                ): selector.selector({"text": {"type": "password"}}),
-                vol.Required(
-                    CONF_UPDATE_INTERVAL,
-                    default=self.options.get(CONF_UPDATE_INTERVAL, CONF_DEFAULT_UPDATE_INTERVAL_SECONDS),
-                ): selector.selector(
-                    {
-                        "number": {
-                            "mode": "box",
-                            CONF_UNIT_OF_MEASUREMENT: "seconds",
-                        }
-                    }
-                ),
-                vol.Required(
-                    CONF_WEBSOCKET_RECONNECT_TIMEOUT,
-                    default=self.options.get(
-                        CONF_WEBSOCKET_RECONNECT_TIMEOUT, CONF_DEFAULT_WEBSOCKET_RECONNECT_TIMEOUT
-                    ),
-                ): selector.selector(
-                    {
-                        "number": {
-                            "mode": "box",
-                            CONF_UNIT_OF_MEASUREMENT: "seconds",
-                        }
-                    }
-                ),
-            }
-        )
-
-        return self.async_show_form(
-            step_id="init",
-            data_schema=schema,
-            errors=errors,
-            last_step=False,
-        )
-
-    async def async_step_modes(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        """First screen for configuration options. Sets arming mode profiles."""
-        errors: dict = {}
-
-        if user_input is not None:
-            self.options.update(user_input)
+            self.options[CONF_FULL_STATE_POLL_INTERVAL] = int(user_input[CONF_FULL_STATE_POLL_INTERVAL])
             return await self.async_step_call()
 
         schema = vol.Schema(
             {
                 vol.Required(
-                    CONF_ARM_HOME,
-                    default=self.options.get(CONF_ARM_HOME, CONF_OPTIONS_DEFAULT[CONF_ARM_HOME]),
-                ): cv.multi_select(CONF_ARM_MODE_OPTIONS),
-                vol.Required(
-                    CONF_ARM_AWAY,
-                    default=self.options.get(CONF_ARM_AWAY, CONF_OPTIONS_DEFAULT[CONF_ARM_AWAY]),
-                ): cv.multi_select(CONF_ARM_MODE_OPTIONS),
-                vol.Required(
-                    CONF_ARM_NIGHT,
-                    default=self.options.get(CONF_ARM_NIGHT, CONF_OPTIONS_DEFAULT[CONF_ARM_NIGHT]),
-                ): cv.multi_select(CONF_ARM_MODE_OPTIONS),
+                    CONF_FULL_STATE_POLL_INTERVAL,
+                    default=self.options.get(
+                        CONF_FULL_STATE_POLL_INTERVAL, CONF_OPTIONS_DEFAULT[CONF_FULL_STATE_POLL_INTERVAL]
+                    ),
+                    # The floor is 5 minutes, not the vendored flow's 1: each
+                    # refresh re-reads every device from an edge that
+                    # rate-limits the whole account.
+                ): selector.selector(
+                    {"number": {"min": 5, "max": 60, "step": 1, "mode": "box", "unit_of_measurement": "minutes"}}
+                ),
             }
         )
+        return self.async_show_form(step_id="polling", data_schema=schema, last_step=False)
 
-        return self.async_show_form(
-            step_id="modes",
-            data_schema=schema,
-            errors=errors,
-            last_step=False,
-        )
-
-    async def async_step_call(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+    async def async_step_call(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Doorbell call feature: the VoIP.ms sub-account, the target number
         and the enable gate, managed here so the bridge never needs hand-edited
         env for it. On save the settings are written to the bridge's shared dir

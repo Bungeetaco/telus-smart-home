@@ -1,7 +1,7 @@
 """Video clip event platform for the TELUS Smart Home integration.
 
 Like cameras, video clip events are served by the camera-bridge (see
-camera-bridge/ in this project's repo) rather than pyalarmdotcomajax's
+camera-bridge/ in this project's repo) rather than the vendored library's
 device model -- the bridge proxies TELUS's video-events API. One
 EventEntity is created per known camera (sharing that camera's device via
 identical device identifiers, so it shows up as a second entity on the same
@@ -29,7 +29,7 @@ from homeassistant import core
 from homeassistant.components.event import DoorbellEventType, EventDeviceClass, EventEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity import DeviceInfo
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, DiscoveryInfoType
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -227,9 +227,18 @@ async def async_setup_entry(
     hass: core.HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,
 ) -> None:
-    """Set up the video event platform."""
+    """Set up the event platform."""
+
+    # The vendored Alarm.com events: a scene event per light paddle. Its
+    # doorbell event needs the vendored camera session, which this integration
+    # does not open, so the vendored platform creates none of those; the
+    # doorbell-press entity below is this fork's, fed by the bridge.
+    # Imported here so that this module's coordinators stay importable without
+    # the vendored package.
+    from .upstream_platform import async_setup_upstream_platform
+
+    await async_setup_upstream_platform("event", hass, config_entry, async_add_entities)
 
     camera_coordinator: CameraBridgeCoordinator = hass.data[DOMAIN][config_entry.entry_id][DATA_CAMERA_COORDINATOR]
 

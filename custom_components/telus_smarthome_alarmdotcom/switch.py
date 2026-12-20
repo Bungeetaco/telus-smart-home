@@ -1,4 +1,9 @@
-"""Alarmdotcom implementation of an HA switch."""
+"""Switches, all served by the camera bridge.
+
+Video automation rules, camera settings (privacy mode, chimes, status LED, app
+notifications), Bluetooth disarming per paired phone and the panel's Bluetooth
+pairing mode. The vendored Alarm.com integration has no switch platform.
+"""
 
 from __future__ import annotations
 
@@ -16,18 +21,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.entity import DeviceInfo, Entity
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, DiscoveryInfoType
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
     UpdateFailed,
-)
-from pyalarmdotcomajax.extensions import (
-    CameraSkybellControllerExtension as libCameraSkybellControllerExtension,
-)
-from pyalarmdotcomajax.extensions import ConfigurationOption as libConfigurationOption
-from pyalarmdotcomajax.extensions import (
-    ConfigurationOptionType as libConfigurationOptionType,
 )
 
 from .arming_devices_coordinator import (
@@ -41,7 +39,6 @@ from .arming_devices_coordinator import (
     async_set_bluetooth_disarming,
     async_set_disarming_enabled,
 )
-from .base_device import ConfigBaseDevice
 from .bridge_client import RateLimitHoldMixin, bridge_get, read_control_secret
 from .camera_settings_coordinator import (
     CameraSettingsCoordinator,
@@ -59,41 +56,22 @@ from .const import (
     CAMERA_BRIDGE_CAMERA_LED_URL_TEMPLATE,
     CAMERA_BRIDGE_CAMERA_NOTIFICATIONS_URL_TEMPLATE,
     CAMERA_BRIDGE_CAMERA_PRIVACY_URL_TEMPLATE,
-    DATA_CONTROLLER,
     DOMAIN,
 )
-from .controller import AlarmIntegrationController
 
 LOGGER = logging.getLogger(__name__)
 
-# TODO: This device contains behavior specific to the Skybell HD. It needs to be made more generic as other devices are supported.
 
 
 async def async_setup_entry(
     hass: core.HomeAssistant,
     config_entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,
 ) -> None:
-    """Set up the sensor platform."""
-
-    controller: AlarmIntegrationController = hass.data[DOMAIN][config_entry.entry_id][DATA_CONTROLLER]
-
-    for device in controller.api.devices.cameras.values():
-        async_add_entities(
-            ConfigOptionSwitch(
-                controller=controller,
-                device=device,
-                config_option=config_option,
-            )
-            for config_option in device.settings.values()
-            if isinstance(config_option, libConfigurationOption)
-            and config_option.option_type is libConfigurationOptionType.BINARY_CHIME
-        )
+    """Set up the platform (bridge-backed entities only)."""
 
     # Video automation rules (recording schedules etc), served by the
-    # camera-bridge -- unrelated to pyalarmdotcomajax's device model, so
-    # this uses its own small coordinator rather than the controller above.
+    # camera-bridge off their own small coordinator.
     automation_coordinator = AutomationRulesCoordinator(hass, config_entry)
     await automation_coordinator.async_refresh()
 
@@ -827,8 +805,8 @@ class PanelBluetoothPairingSwitch(CoordinatorEntity[PanelBluetoothCoordinator], 
 
     Attached to the integration's service device rather than to a phone or to the
     alarm panel entity's device. It belongs to neither of the first two -- there
-    is no phone it is about -- and the panel device comes from
-    pyalarmdotcomajax's device model, which this bridge-served entity has no
+    is no phone it is about -- and the panel device belongs to the vendored
+    Alarm.com platforms, which this bridge-served entity has no
     handle on and which is not guaranteed to exist. The service device is where
     the other account-level entities (auth health, the talkdown counters) already
     live and is created unconditionally at setup.
@@ -919,40 +897,3 @@ class PanelBluetoothPairingSwitch(CoordinatorEntity[PanelBluetoothCoordinator], 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Stop the panel pairing new Bluetooth devices."""
         await self._async_set(False)
-
-
-class ConfigOptionSwitch(ConfigBaseDevice, SwitchEntity):  # type: ignore
-    """Integration Switch Entity."""
-
-    _attr_device_class = SwitchDeviceClass.SWITCH
-
-    @property
-    def is_on(self) -> bool:
-        """Return true if the binary sensor is on."""
-        return self._config_option.current_value is libCameraSkybellControllerExtension.ChimeOnOff.ON
-
-    @property
-    def icon(self) -> str | None:
-        """Return the icon to use in the frontend, if any."""
-        if self._config_option.option_type is libConfigurationOptionType.BINARY_CHIME:
-            return "mdi:bell" if self.is_on else "mdi:bell-off"
-
-        return super().icon if isinstance(super().icon, str) else None
-
-    async def async_turn_on(self, **kwargs) -> None:  # type: ignore
-        """Turn on."""
-        await self._device.async_change_setting(
-            self._config_option.slug,
-            libCameraSkybellControllerExtension.ChimeOnOff.ON,
-        )
-
-        await self._controller.update_coordinator.async_refresh()
-
-    async def async_turn_off(self, **kwargs) -> None:  # type: ignore
-        """Turn off."""
-        await self._device.async_change_setting(
-            self._config_option.slug,
-            libCameraSkybellControllerExtension.ChimeOnOff.OFF,
-        )
-
-        await self._controller.update_coordinator.async_refresh()

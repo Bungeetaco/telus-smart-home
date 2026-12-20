@@ -1,68 +1,86 @@
 # TELUS Smart Home (custom_components/telus_smarthome_alarmdotcom)
 
-**This is a permanent, hand-maintained fork, not tracked against the
-upstream `alarmdotcom` project it started from.** It's installable via HACS
-as a custom repository (see the top-level README's "Installing" section),
-which gives you a convenient install/update mechanism against *this* repo's
-own git tags, but there's no automatic sync with upstream `alarmdotcom` or
-any other package manager. Do not delete/replace this directory expecting
-some other tool to bring it back "clean"; any future changes need to be
-made directly to the files here (or in this project's own repo), the same
-way this fork itself was built.
+**Two kinds of code live in this directory, and they are maintained
+differently.** Everything under `upstream/` is the parent integration
+(`pyalarmdotcom/alarmdotcom`) and its embedded library, copied in unmodified by
+`tools/sync_upstream.py`: never edit it by hand, a CI job fails if a file in it
+differs from the sync's output, and a change it needs goes in as a patch file
+under `tools/upstream_patches/`. Everything else is this project's own code and
+is edited here directly. It's installable via HACS as a custom repository (see
+the top-level README's "Installing" section), which installs and updates
+against *this* repo's own git tags.
 
 ## What this is
 
-A fork of the community `alarmdotcom` Home Assistant integration
-(`pyalarmdotcomajax`), patched to work with **TELUS Smart Home**, which is a
-white-labeled Alarm.com system that uses its own SSO handoff instead of
-Alarm.com's normal login flow. The domain is `telus_smarthome_alarmdotcom`.
+The community `alarmdotcom` Home Assistant integration, vendored and wrapped
+to work with **TELUS Smart Home**, a white-labeled Alarm.com system that uses
+its own SSO handoff instead of Alarm.com's normal login flow, plus this
+project's camera-bridge features. The domain is
+`telus_smarthome_alarmdotcom`.
 
-- `telus_auth_patch.py`: monkeypatches `pyalarmdotcomajax` at import time
-  (imported for its side effect from `__init__.py` and `config_flow.py`) to
-  perform the TELUS-specific SSO handoff before falling into the normal
-  Alarm.com login/session code. If TELUS ever changes this SSO flow
-  server-side, this is the first place to look; errors from it surface in
-  the config flow as `telus_sso_error` (distinct from `invalid_auth`, which
-  means the library got a normal "wrong password" response).
-- `controller.py`: owns the `pyalarmdotcomajax` `AlarmController`, the
-  `DataUpdateCoordinator`, the websocket keep-alive, and simple auth-health
-  tracking (`auth_health` / `auth_health_detail` / `last_auth_success`)
-  surfaced via the diagnostic sensor in `sensor.py`.
-- `config_flow.py`: login (`user`), 2FA (`otp_select_method` /
-  `otp_submit`), reauth (`reauth` / `reauth_confirm`), and **reconfigure**
-  (`reconfigure`) flows. The reconfigure flow (Settings → Devices & Services
-  → this integration's card → ⋮ → *Reconfigure*) lets you update the TELUS
-  username/password in place; it does **not** delete/recreate the config
-  entry, so all existing entities/devices/automations referencing them are
-  preserved (removing and re-adding the integration would regenerate every
-  entity ID).
-- `sensor.py`: the "Auth Health" diagnostic sensor (`ok` /
-  `reauth_required` / `telus_error`), so auth problems are visible as a
-  normal HA entity/history graph instead of only in logs or via the reauth
-  notification; plus the Recent Events activity-feed sensor, the talkdown
-  status/failure sensors, the bridge-served per-camera diagnostic
-  (signal / battery / status) and solar-panel sensors, and the per-camera
-  stream-health sensors (stream state / dropped frames / audio state, off
-  the bridge's `/control/status`); see `docs/ha-integration.md` for the full
-  entity list.
-- `alarm_control_panel.py`, `lock.py`, `binary_sensor.py`, `cover.py`,
-  `light.py`, and `climate.py` mirror the upstream integration's entity
-  platforms, built on the shared `base_device.py` base classes;
-  `binary_sensor.py` additionally carries the camera-bridge connectivity
-  sensor, on the stream-health coordinator it shares with `sensor.py`.
-- `switch.py`, `select.py`, `number.py`, and `button.py` carry both the
-  upstream-style config-option entities (built on `base_device.py`) and this
-  fork's bridge-backed camera/panel settings entities (privacy mode, chime,
+- `upstream/`: the vendored parent integration: its hub, entity base,
+  platforms, config flow and its Alarm.com library, here named
+  `_telus_pyalarmdotcomajax` so that it cannot collide with the parent
+  integration installed beside this one. `upstream/VENDORED.md` names the
+  release it was taken from and the patches applied to it. The library signs
+  in to TELUS itself when the config entry carries `provider: telus`.
+- `hub.py`: `TelusHub`, a subclass of the vendored hub. It keeps the auth
+  health the diagnostic sensor reports (`auth_health` /
+  `auth_health_detail` / `last_auth_success`, from how each full device
+  refresh ended and whether the live update connection is up), refuses to
+  remove a device the camera bridge registered when Alarm.com stops listing
+  its id, and can release everything it holds without unloading platforms.
+- `__init__.py`: this integration's own entry setup, unload, migration and
+  device-removal hook. It does not call the vendored entry setup, and so
+  leaves off the vendored features this install must not run: the
+  activity-feed poll, the browser-side cameras and their dashboard card, and
+  the vendored bypass, auto-off and temporary-access services.
+- `upstream_platform.py`: runs a vendored platform for this entry with its
+  orphan cleanup replaced by one that removes nothing (the vendored cleanup
+  deletes every entity of the entry that the library does not report, which
+  here includes all the bridge's), and drops the entities of the features
+  left off.
+- `config_flow.py`: a subclass of the vendored flow: login (`user`), 2FA
+  (`otp_select_method` / `otp_app_submit` / `otp_submit`), reauth
+  (`reauth` / `reauth_confirm`), and **reconfigure** (`reconfigure`). It
+  always signs in to TELUS, keys the entry by the account email, merges
+  instead of replacing the entry's data on reauth, and refuses credentials
+  that belong to a different account. The reconfigure flow (Settings →
+  Devices & Services → this integration's card → ⋮ → *Reconfigure*) lets you
+  update the TELUS username/password in place; it does **not** delete/recreate
+  the config entry, so all existing entities/devices/automations referencing
+  them are preserved (removing and re-adding the integration would regenerate
+  every entity ID). The options flow adds the doorbell call settings.
+- `sensor.py`: the vendored sensors (per-device battery level and status,
+  battery summaries, water-meter readings), then this project's: the "Auth
+  Health" diagnostic sensor (`ok` / `reauth_required` / `telus_error`), so
+  auth problems are visible as a normal HA entity/history graph instead of
+  only in logs or via the reauth notification; the Recent Events
+  activity-feed sensor, the talkdown status/failure sensors, the
+  bridge-served per-camera diagnostic (signal / battery / status) and
+  solar-panel sensors, and the per-camera stream-health sensors (stream
+  state / dropped frames / audio state, off the bridge's `/control/status`);
+  see `docs/ha-integration.md` for the full entity list.
+- `alarm_control_panel.py`, `lock.py`, `cover.py`, `light.py`, `climate.py`
+  and `valve.py` only run the vendored platform of the same name.
+  `binary_sensor.py`, `button.py` and `event.py` run the vendored platform and
+  then add this project's own entities: the camera-bridge connectivity
+  sensor (on the stream-health coordinator it shares with `sensor.py`), the
+  camera siren buttons, and the camera, activity and doorbell events.
+- `switch.py`, `select.py` and `number.py` have no vendored half. They carry
+  the bridge-backed camera/panel settings entities (privacy mode, chime,
   status LED, app-notification toggles, speaker volume, chime type,
-  notification format, live resolution, siren buttons, Bluetooth disarming),
-  built on `CameraSettingsEntity` and dedicated coordinators instead.
+  notification format, live resolution, Bluetooth disarming), built on
+  `CameraSettingsEntity` and dedicated coordinators.
 - `camera.py` and `event.py` serve bridge-backed live video, snapshots and
   clip events; `bridge_client.py` and the coordinator modules
   (`camera_settings_coordinator.py`, `arming_devices_coordinator.py`) are the
   shared plumbing to the bridge's loopback control API; `speak_service.py`,
-  `bypass_service.py`, `unpair_service.py` and `clip_view.py` provide the
-  fork's services and the signed clip-link HTTP view. Details in
-  `docs/ha-integration.md`.
+  `bypass_service.py`, `unpair_service.py` and `clip_view.py` provide this
+  project's services and the signed clip-link HTTP view. `diagnostics.py`
+  wraps the vendored diagnostics dump and redacts this project's own secrets
+  from it; `device_trigger.py` re-exports the vendored scene triggers.
+  Details in `docs/ha-integration.md`.
 
 ## Credential sync with the camera bridge
 
@@ -91,8 +109,9 @@ the bridge's own README for the other half of this contract.
 
 ## Known limitations / deferred work
 
-- Wrong-password vs. MFA-challenge vs. server-error differentiation is done
-  at the exception-type level (`invalid_auth` / `telus_sso_error` /
-  `cannot_connect`), not by inspecting TELUS's actual response bodies;
-  doing that safely would require deliberately triggering those responses
-  against a live account, which risks rate-limiting/lockout.
+- Whether a failed sign-in is a wrong password, a verification-code
+  challenge or a server error is decided from the HTTP status of each sign-in
+  step and the exception type it maps to (`telus_invalid_auth` /
+  `cannot_connect` in the config flow), not by inspecting TELUS's response
+  bodies; doing that safely would require deliberately triggering those
+  responses against a live account, which risks rate-limiting/lockout.

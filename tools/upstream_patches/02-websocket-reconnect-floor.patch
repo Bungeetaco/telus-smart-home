@@ -1,0 +1,74 @@
+--- a/_pyalarmdotcomajax/websocket/client.py
++++ b/_pyalarmdotcomajax/websocket/client.py
+@@ -66,6 +66,26 @@
+ # ends in RECONNECTED and a full refresh.
+ WS_TOKEN_FETCH_TIMEOUT_S = 15
+ 
++# TELUS fork: every reconnect costs a token request against an edge that rate-limits and can lock the account.
++# No wait is shorter than MIN_RECONNECT_WAIT_S, and a connection that opens and then closes within
++# SHORT_LIVED_CONNECTION_S counts as a failure: each one in a row doubles the wait, starting at
++# SHORT_LIVED_BASE_WAIT_S. Without this a server that accepts the handshake and closes at once (seen on a TELUS
++# account for a rejected URL form) is retried every few seconds for as long as it keeps doing so, because a
++# successful handshake resets the attempt count.
++MIN_RECONNECT_WAIT_S = 2
++SHORT_LIVED_CONNECTION_S = 30
++SHORT_LIVED_BASE_WAIT_S = 30
++
++
++def reconnect_wait_s(connect_attempts: int, short_lived_connections: int, jitter: float) -> int:
++    """Seconds to wait before the next connection attempt. ``jitter`` is a random number in [0, 1)."""
++
++    wait = max(round(min(10 * connect_attempts * jitter, MAX_RECONNECT_WAIT_S)), MIN_RECONNECT_WAIT_S)
++    if short_lived_connections > 0:
++        doubled = SHORT_LIVED_BASE_WAIT_S * 2 ** min(short_lived_connections - 1, 10)
++        wait = max(wait, min(doubled, MAX_RECONNECT_WAIT_S))
++    return wait
++
+ # How many raw frames to keep for diagnostics. The old cap of 25 was useless on
+ # any real account: a household with three phones reporting geofence crossings
+ # (event type 555) produces a frame every few seconds, so the buffer covered
+@@ -234,9 +254,11 @@
+ 
+         self._set_state(WebSocketState.CONNECTING)
+         connect_attempts = 0
++        short_lived_connections = 0
+ 
+         while True:
+             connect_attempts += 1
++            connected_at: float | None = None
+ 
+             stage = "token fetch"
+             stage_started = time.monotonic()
+@@ -259,6 +281,7 @@
+                         )
+                     stage = "event stream"
+                     stage_started = time.monotonic()
++                    connected_at = stage_started
+                     self._set_state(
+                         WebSocketState.CONNECTED if connect_attempts == 1 else WebSocketState.RECONNECTED,
+                     )
+@@ -284,6 +307,7 @@
+ 
+                 if planned_refresh:
+                     connect_attempts = 0
++                    short_lived_connections = 0
+                     continue
+ 
+                 if log.isEnabledFor(logging.DEBUG):
+@@ -326,8 +350,14 @@
+             # hour of an Alarm.com or internet outage) while emitting DISCONNECTED rather than DEAD, so nothing
+             # restarted it and Home Assistant kept reporting the integration available with no live updates.
+ 
+-            reconnect_wait = round(
+-                min(10 * connect_attempts * random.random(), MAX_RECONNECT_WAIT_S)  # noqa: S311
++            if connected_at is not None:
++                if time.monotonic() - connected_at < SHORT_LIVED_CONNECTION_S:
++                    short_lived_connections += 1
++                else:
++                    short_lived_connections = 0
++
++            reconnect_wait = reconnect_wait_s(
++                connect_attempts, short_lived_connections, random.random()  # noqa: S311
+             )
+ 
+             log.debug(

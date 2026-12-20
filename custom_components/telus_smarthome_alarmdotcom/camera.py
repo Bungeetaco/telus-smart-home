@@ -1,6 +1,6 @@
 """Camera platform for the TELUS Smart Home integration.
 
-Cameras aren't part of pyalarmdotcomajax's device model -- they're served
+Cameras are not taken from the vendored library's device model -- they're served
 entirely by the standalone camera-bridge container (see camera-bridge/ in
 this project's repo), which owns the TELUS video API session, the WebRTC
 (Janus) to RTSP transcoding, and its own periodic TELUS camera-list poll.
@@ -33,6 +33,7 @@ from homeassistant.helpers.update_coordinator import (
 
 from .bridge_client import bridge_get, read_control_secret
 from .const import (
+    BRIDGE_CAMERA_MANUFACTURER,
     CAMERA_BRIDGE_CAMERAS_URL,
     CAMERA_BRIDGE_SNAPSHOT_URL_TEMPLATE,
     CAMERA_DISCOVERY_POLL_INTERVAL_SECONDS,
@@ -156,7 +157,7 @@ class TelusCamera(CoordinatorEntity[CameraBridgeCoordinator], Camera):
             identifiers={(DOMAIN, camera_id)},
             connections=connections,
             name=cam["name"],
-            manufacturer="TELUS Smart Home",
+            manufacturer=BRIDGE_CAMERA_MANUFACTURER,
             model=cam.get("model"),
             sw_version=cam.get("firmware"),
         )

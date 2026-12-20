@@ -2,17 +2,20 @@
 
 The `telus_smarthome_alarmdotcom` custom integration is a Home Assistant **hub** integration
 that brings a TELUS Smart Home (white-labeled Alarm.com) account into Home
-Assistant. It is a fork of the community `alarmdotcom` integration, re-pointed at
-TELUS's SSO login and extended with a set of camera/video features served by a
-separate [camera bridge](camera-bridge.md).
+Assistant. Its Alarm.com core is the community `alarmdotcom` integration,
+vendored unmodified; this project's own code wraps that core for a TELUS
+account and adds a set of camera/video features served by a separate
+[camera bridge](camera-bridge.md).
 
-Almost all device support (alarm panels, locks, sensors, thermostats, lights,
-etc.) comes from the `pyalarmdotcomajax` library. The integration layers on top
-of it:
+All device support (alarm panels, locks, sensors, thermostats, lights, valves,
+etc.) comes from the vendored code under `upstream/`: the parent integration's
+hub, entity base and platforms, and the Alarm.com library embedded in it. This
+project's code layers on top of it:
 
-- a **TELUS SSO login** replacement for the library's native Alarm.com login,
-- **websocket resilience + push-to-HA** behavior so state changes appear
-  immediately, and
+- its **own entry setup**, which runs the vendored hub and platforms and
+  leaves off the vendored features that would conflict with the camera bridge,
+- **fences** that stop vendored housekeeping from deleting the entities and
+  devices the bridge owns, and
 - a family of **camera / video-clip / activity-feed** entities that are *not*
   part of the library's device model and instead talk to the local camera
   bridge over loopback HTTP.
@@ -33,15 +36,20 @@ From `manifest.json`:
 | --- | --- |
 | `domain` | `telus_smarthome_alarmdotcom` |
 | `integration_type` | `hub` |
-| `iot_class` | `cloud_polling` |
+| `iot_class` | `cloud_push` |
 | `config_flow` | `true` |
 | `dependencies` | `http` (the signed clip-link view registers on Home Assistant's HTTP server) |
-| `requirements` | `pyalarmdotcomajax==0.5.13` |
+| `requirements` | `beautifulsoup4`, `click`, `mashumaro`, `phonenumbers`, `pyhumps`, `typer` |
 
-The config-entry schema is at **version 4** (see [Config-entry
-migrations](#config-entry-migrations)). Despite the `cloud_polling` IoT class,
-the integration is push-first in practice (see [The update
-model](#the-update-model)); polling is the fallback.
+The requirements are what the vendored library imports. The library itself is
+not one of them: it ships inside the integration. `click` is declared here
+although the vendored manifest does not list it, because the library imports
+it.
+
+The config-entry schema is at **version 5.2** (see [Config-entry
+migrations](#config-entry-migrations)). The minimum Home Assistant version is
+2026.12.0 (`hacs.json`). State arrives by push (see [The update
+model](#the-update-model)); a periodic full refresh is the safety net.
 
 ---
 
@@ -50,73 +58,170 @@ model](#the-update-model)); polling is the fallback.
 ```
 ┌──────────────────────────── Home Assistant ────────────────────────────┐
 │                                                                         │
-│  config entry ──► AlarmIntegrationController ──► pyalarmdotcomajax API   │
-│                        │                              │                  │
-│                        │  (patched at import time)    │                  │
-│                        ▼                              ▼                  │
-│              DataUpdateCoordinator            REST poll + push websocket │
-│                        │                                                 │
-│      ┌─────────────────┼───────────────── entity platforms ──────────┐  │
-│      │ alarm_control_panel, binary_sensor, lock, cover, light,        │  │
-│      │ button, number, switch, select, climate, sensor                │  │
+│  config entry ──► TelusHub (hub.py) ──► vendored Alarm.com library       │
+│                     │  subclass of the        │                          │
+│                     │  vendored AlarmHub      ▼                          │
+│                     │              push websocket + periodic refresh     │
+│                     ▼                                                    │
+│      ┌──────────────── entity platforms ─────────────────────────────┐  │
+│      │ vendored (upstream/): alarm_control_panel, binary_sensor,      │  │
+│      │ lock, cover, light, climate, valve, button, sensor, event      │  │
+│      │ this project's own: camera, number, select, switch, and the    │  │
+│      │ bridge entities added to binary_sensor/button/sensor/event     │  │
 │      └────────────────────────────────────────────────────────────────┘ │
-│                                                                         │
-│      camera / event platforms + some switch/binary_sensor entities      │
 │                        │  (loopback HTTP, Bearer secret)                 │
 └────────────────────────┼────────────────────────────────────────────────┘
                          ▼
               Camera bridge container  (127.0.0.1:8199/control/*)
 ```
 
-The controller and the library device tree drive the "real" Alarm.com devices.
-A second, parallel data path (several small `DataUpdateCoordinator`s hitting
-the camera bridge's local control server) drives cameras, video-clip events,
-the activity feed, and video-automation switches.
+The hub and the library's resources drive the "real" Alarm.com devices; their
+entities subscribe to the library's events and are not polled. A second,
+parallel data path (several small `DataUpdateCoordinator`s hitting the camera
+bridge's local control server) drives cameras, video-clip events, the activity
+feed, and video-automation switches.
+
+---
+
+## Vendored code and its fences
+
+### What is vendored
+
+`upstream/` is a copy of the Home Assistant integration
+`pyalarmdotcom/alarmdotcom`, including the Alarm.com library that project
+embeds. `upstream/VENDORED.md` names the release and commit it was taken from
+(`v2026.12.16` at the time of writing), the patches applied, and the licenses
+the directory keeps; `upstream/.vendored.json` records a hash of every file.
+
+The directory is **generated, never edited**. `tools/sync_upstream.py --source
+<parent checkout>` produces it: it copies the parent's integration directory
+(without its brand images and its dashboard card), applies the patch files in
+`tools/upstream_patches/`, sets `DOMAIN` to this integration's, and renames the
+embedded library from `_pyalarmdotcomajax` to `_telus_pyalarmdotcomajax`. The
+rename is what lets the parent integration be installed beside this one: the
+library is imported by a top-level name from a directory the vendored package
+puts on `sys.path`, and two copies under one name would be whichever loaded
+first.
+
+Two patches are applied, each restoring behaviour this integration depends on
+and the parent does not have:
+
+| Patch | What it changes |
+| --- | --- |
+| `01-telus-signin-classification.patch` | In the TELUS sign-in, a refusal of the session check, or a sign-in that does not land on the dashboard, raises `UnexpectedResponse` and not `AuthenticationFailed`. Only the password step is a verdict on the credentials (see [TELUS SSO authentication](#telus-sso-authentication)). |
+| `02-websocket-reconnect-floor.patch` | The wait before a websocket reconnect never goes below 2 s, and a connection that is closed within 30 s of opening backs off on its own count, from 30 s doubling to five minutes. Unpatched, each successful handshake resets the wait to almost nothing, so a server that accepts and hangs up at once is retried every few seconds. |
+
+`tools/sync_upstream.py --check` verifies the tree against its record: every
+file's hash, no file added or missing, the patch set unchanged, and that
+`manifest.json` declares every requirement the vendored manifest does. CI runs
+it (see [development.md](development.md)).
+
+### What wraps it
+
+| Module | Role |
+| --- | --- |
+| `hub.py` | `TelusHub`, a subclass of the vendored `AlarmHub`. Keeps the auth health the Auth Health sensor reports; refuses to remove a device the bridge owns; adds `async_shutdown()`; makes the vendored platform list this integration's. |
+| `__init__.py` | Entry setup, unload, migration and the device-removal hook. This integration's own; the vendored entry setup is never called. |
+| `upstream_platform.py` | Runs one vendored platform for the entry, fenced. |
+| `alarm_control_panel.py`, `lock.py`, `cover.py`, `light.py`, `climate.py`, `valve.py` | Delegate to the vendored platform of the same name and add nothing. |
+| `binary_sensor.py`, `button.py`, `sensor.py`, `event.py` | Run the vendored platform, then add this project's bridge-served entities. |
+| `camera.py`, `number.py`, `select.py`, `switch.py` | This project's alone; no vendored half runs. |
+| `config_flow.py` | Subclasses the vendored config and options flows (see [Config flow](#config-flow)). |
+| `diagnostics.py` | Wraps the vendored diagnostics (see [Diagnostics](#diagnostics)). |
+| `device_trigger.py` | Re-exports the vendored device triggers, which Home Assistant looks for under the integration's own package. |
+
+### The fences
+
+Each fence exists because the vendored code is written for an install that is
+nothing but the vendored integration, and each **fails loudly** when the
+vendored code moves what it depends on, instead of quietly ceasing to protect.
+
+- **Orphan cleanup is disabled.** Every vendored device platform ends its setup
+  by deleting each registry entity of the config entry, in its domain, whose
+  unique id the library does not report. Here the same entry also owns the
+  camera bridge's entities, which the library has never heard of; run as it
+  is, the cleanup deletes them on every start. `upstream_platform.prepare()`
+  replaces the cleanup function in the vendored platform module with one that
+  removes nothing. If a vendored platform listed in `PLATFORMS_WITH_CLEANUP` no
+  longer has the function, `prepare()` raises `RuntimeError` and the platform
+  does not set up. A retired Alarm.com device's entities are therefore not
+  removed automatically at setup; a device Alarm.com stops listing while the
+  entry is loaded is still removed by the hub (next item), and anything left
+  can be deleted from its device page (see [Deleting a device from its
+  page](#deleting-a-device-from-its-page)).
+- **Deleted-device removal skips bridge-owned devices.** The vendored hub
+  removes a registered device, with its entities, when Alarm.com stops listing
+  its id. The bridge's cameras and the paired phones are registered under ids
+  in the same `<unit>-<n>` namespace. `TelusHub.is_bridge_owned_device()`
+  answers yes on either of two signs: the bridge currently reports the id (as a
+  camera or a paired phone), or the registered device carries the stamp this
+  project's registration puts on it (manufacturer `TELUS Smart Home` for a
+  bridge camera, model `Bluetooth arming device` for a phone). The stamp is
+  what still answers when the bridge is down and its lists are empty.
+- **Entities of features left off are not added.** The vendored sensor platform
+  creates a recent-activity sensor and an active-auto-off-timers sensor that
+  report on vendored features this integration never starts.
+  `async_setup_upstream_platform()` drops entities of those classes
+  (`SKIPPED_ENTITY_CLASSES`); if a class of that name is gone from the vendored
+  module, `prepare()` raises.
+- **The platform list is replaced in place.** The vendored hub unloads the
+  platforms named in the vendored `const.PLATFORMS`. `hub.py` overwrites that
+  list's contents with this integration's `PLATFORMS` at import, and raises
+  `TypeError` if it is no longer a list.
+
+### Vendored features left off
+
+The vendored entry setup starts these; this integration's does not, and the
+code for them sits unused in `upstream/`:
+
+| Feature | Why it is off |
+| --- | --- |
+| Activity-feed poll (every 15 s against the website) | This integration reads the same feed through the camera bridge, which holds off when TELUS rate-limits. The tracker object is still built, because vendored platforms take it as an argument, but never started; an unstarted tracker makes no request. |
+| Browser-side cameras and their dashboard card | They open a second live-video consumer on the cameras the bridge already streams. `runtime_data.camera_session` is `None`, so the vendored event platform creates no doorbell event either; the doorbell-press entity is this project's. |
+| `bypass_sensor` / `unbypass_sensor` services | A second bypass path beside `bypass_sensors`, without its checks. |
+| Auto-off and temporary-access services | Not adopted; nothing here depends on them. The auto-off manager is loaded because vendored platforms read it. |
 
 ---
 
 ## Setup and teardown lifecycle
 
-### Import-time monkeypatches
-
-`__init__.py` imports three patch modules **before anything else**, and
-`config_flow.py` imports the auth patch too. Each patches `pyalarmdotcomajax` at
-Python-import time from within `custom_components/`, so the patches persist
-across Home Assistant Core container updates (the library is re-installed on
-update, but these files are not). Order matters: the patches must be in place
-before any `AlarmController` is constructed.
-
-| Module | Purpose |
-| --- | --- |
-| `telus_auth_patch` | Replace the library login with TELUS SSO; re-point base URLs |
-| `telus_ws_heartbeat_patch` | Add a websocket keepalive ping so the idle socket survives |
-| `telus_ws_push_patch` | Keep the socket alive on bad messages; refresh HA on each push |
-
-These are covered in detail under [The update model](#the-update-model) and
-[TELUS SSO authentication](#telus-sso-authentication).
-
 ### `async_setup_entry` sequence
 
-`async_setup_entry` (in `__init__.py`) runs the following, in order:
+`async_setup_entry` (in `__init__.py`) runs the following, in order. The
+vendored package is imported inside the function, not at module level, so this
+project's own modules stay importable without it.
 
 1. **Clip-link secret.** If the entry has no `clip_link_secret`, generate a
    32-byte hex secret and persist it into `config_entry.data`. This secret signs
    the clip-redirect links served by `clip_view.py`. It is generated once and
    **never rotated**: the signatures live inside already-delivered phone
    notifications, so a new secret would break every older clip link. It is
-   created here, before the coordinators, so `event.py` can always assume it
-   exists.
+   written before the hub is initialised, because the hub registers an update
+   listener that reloads the entry on *any* entry update.
 2. **Clip-redirect view.** Register `TelusClipRedirectView` on HA's HTTP server,
    guarded by a per-HA-run sentinel (`clip_view_registered`). Views cannot be
    unregistered and aiohttp raises on duplicate routes, so this happens once per
    HA run, not once per entry setup.
-3. **Controller.** Construct `AlarmIntegrationController` and `await
-   controller.initialize()`. Exceptions are translated to HA's setup states:
-   - `OtpRequired` / `AuthenticationFailed` / `ConfigureTwoFactorAuthentication`
-     → `ConfigEntryAuthFailed` (triggers reauth).
-   - `TimeoutError` / `AlarmdotcomException` / `aiohttp.ClientError` →
-     `ConfigEntryNotReady` (HA retries with backoff).
-4. **Camera coordinator.** Construct the shared `CameraBridgeCoordinator` and
+3. **Auto-off store.** Load the vendored auto-off manager's stored state, before
+   signing in, so that nothing between a successful sign-in and the platform
+   forward can fail on local storage.
+4. **Hub.** Construct `TelusHub` and `await hub.initialize()`: sign in, load
+   every device, start the websocket, start the periodic refresh, register the
+   update listener. The vendored hub maps the library's errors itself (bad
+   credentials or a required verification code → `ConfigEntryAuthFailed`, which
+   starts a reauth; anything else → `ConfigEntryNotReady`, which HA retries with
+   backoff). Setup repeats the mapping for a raw library exception, so a sign-in
+   failure can never surface as a generic setup error, which Home Assistant
+   neither retries nor offers reauth for.
+
+   Everything from here to the platform forward runs in a block that, on any
+   failure, removes the entry's `hass.data` and calls `hub.async_shutdown()`:
+   the session, the websocket, the refresh timer and the update listener are
+   released, or each failed setup would leave a live set behind.
+5. **Runtime data.** Set `config_entry.runtime_data` to the vendored
+   `AlarmEntryData` the vendored platforms read: the hub, the auto-off manager,
+   `camera_session=None`, and the unstarted activity tracker.
+6. **Camera coordinator.** Construct the shared `CameraBridgeCoordinator` and
    `async_refresh()` it. It is created here (not in `camera.py`) so both
    `camera.py` and `event.py` share one instance regardless of platform setup
    order. `async_refresh()` is used deliberately instead of
@@ -125,26 +230,17 @@ These are covered in detail under [The update model](#the-update-model) and
    independently-deployed bridge is briefly unreachable at startup. Here a bridge
    failure simply leaves the coordinator data empty; camera/event entities appear
    on a later poll.
-5. **Activity coordinator.** Construct the shared `ActivityHistoryCoordinator`
+7. **Activity coordinator.** Construct the shared `ActivityHistoryCoordinator`
    and `async_refresh()` it, same reasoning: shared so `sensor.py`'s activity
    feed reads the same data `event.py` polls.
-6. **Store in `hass.data`.** Under `hass.data[DOMAIN][entry_id]` with keys
-   `DATA_CONTROLLER`, `DATA_CAMERA_COORDINATOR`, `DATA_ACTIVITY_COORDINATOR`.
-7. **Websocket monitor.** Start `controller.async_start_websocket_monitor()` as a
-   **tracked background task** via `config_entry.async_create_background_task`.
-   Tracking matters: the monitor loops forever, so an untracked task would
-   survive unload and keep running against a closed session: one leaked,
-   permanently-reconnecting task per reload (and every options save, reauth, or
-   reconfigure is a reload).
-8. **Shutdown listener.** Register an `EVENT_HOMEASSISTANT_STOP` listener that
-   awaits `controller.stop()`, wrapped in `async_on_unload`.
-9. **Device pruning.** Reconcile the HA device registry against the current
-   Alarm.com device list (see [Device pruning](#device-pruning-and-virtual-devices)).
-10. **Virtual devices.** Create device-registry entries for Skybell cameras
-    (config-only; video is handled by the bridge, not here).
-11. **Forward platforms.** `async_forward_entry_setups(config_entry, PLATFORMS)`
-    sets up all 13 entity platforms.
-12. **Speak services.** Register the `telus_smarthome_alarmdotcom.speak` talkdown service
+8. **Store in `hass.data`.** Under `hass.data[DOMAIN][entry_id]` with keys
+   `DATA_HUB`, `DATA_CAMERA_COORDINATOR`, `DATA_ACTIVITY_COORDINATOR`.
+9. **Anchor devices, then platforms.** Register every partition's device and
+   the "TELUS Smart Home Integration" service device (see [Device pruning and
+   virtual devices](#device-pruning-and-virtual-devices)), then
+   `async_forward_entry_setups(config_entry, PLATFORMS)` sets up all 14 entity
+   platforms.
+10. **Speak services.** Register the `telus_smarthome_alarmdotcom.speak` talkdown service
     (and its companion `telus_smarthome_alarmdotcom.stop_speaking`, which ends whatever is
     currently playing; stopping when nothing is playing is a no-op, so it is
     safe to call unconditionally from an automation)
@@ -162,11 +258,10 @@ These are covered in detail under [The update model](#the-update-model) and
     [control-api.md](control-api.md#post-controlcamerascamera_idtalk)).
     The talk route's `codec` field is deliberately **not** exposed: only
     mu-law works on the reference doorbell, and a one-option selector would
-    only invite a broken value. The passthrough is verified by `py_compile`
-    and code reading only: it has not been fired against a live doorbell, and
-    `speak_service.py` is outside what the integration's test suites cover
-    (see [development.md](development.md#the-integration-suites)).
-13. **Bypass service.** Register `telus_smarthome_alarmdotcom.bypass_sensors`, which bypasses
+    only invite a broken value. The passthrough is pinned by
+    `tests/test_speak_service.py`; it has not been fired against a live
+    doorbell.
+11. **Bypass service.** Register `telus_smarthome_alarmdotcom.bypass_sensors`, which bypasses
     or un-bypasses named sensors on the alarm partition. **A bypassed zone does
     not trigger the alarm until it is put back**, which is why this is a service
     rather than a switch on every sensor row: a stray tap should not be able to
@@ -178,10 +273,11 @@ These are covered in detail under [The update model](#the-update-model) and
     Two live-verified details it accounts for: the partition itself is re-read
     before every write and refuses when it says no (notably when armed, on a
     panel reporting `canBypassSensorWhenArmed` false), and the change takes about
-    **ten seconds** to reach the sensor, so the post-write refresh is delayed
-    past that window rather than firing immediately and reading the old state.
+    **ten seconds** to reach the sensor, so the post-write re-read (one coalesced device-state fetch, asked of the
+    library) is delayed past that window rather than firing immediately and
+    reading the old state.
 
-14. **Unpair service.** Register `telus_smarthome_alarmdotcom.unpair_arming_device`, which
+12. **Unpair service.** Register `telus_smarthome_alarmdotcom.unpair_arming_device`, which
     removes one phone from the panel's Bluetooth disarming so it can no longer
     disarm on approach. **It cannot be undone from Home Assistant**: re-pairing
     needs physical access to both the phone and the panel, which is the whole
@@ -197,85 +293,70 @@ These are covered in detail under [The update model](#the-update-model) and
     is not an arming-device switch. The vendor's own unpair-all is not exposed at
     any level.
 
-15. **Debug event listener.** Register a listener for `DEBUG_REQ_EVENT` that dumps
-    a device's `debug_data` to the log, wrapped in `async_on_unload`.
+13. **Debug event listener.** Register a listener for the vendored
+    `DEBUG_REQ_EVENT`, fired by a device's Debug button. A resource's JSON can
+    carry account details, so the listener logs only that the resource is
+    present, at warning level. Wrapped in `async_on_unload`.
 
-### Controller initialization
+### Hub initialization
 
-`AlarmIntegrationController.initialize()` (in `controller.py`):
-
-1. Calls `initialize_lite()`, which constructs the `pyalarmdotcomajax`
-   `AlarmController` with a **dedicated aiohttp session**
-   (`async_create_clientsession`) (the SSO handshake needs an isolated cookie
-   jar) and calls `async_login()` (the TELUS-patched login).
-2. Reads options, registers a config-entry update listener that reloads on
-   options change.
-3. Creates the main `DataUpdateCoordinator` with `update_method=async_update`
-   and `update_interval` from options (default 300 s).
-4. Registers the coordinator with `telus_ws_push_patch` so websocket pushes
-   notify its listeners.
-5. `await update_coordinator.async_config_entry_first_refresh()`: the first
-   REST poll that populates device state.
-6. Starts the 60-second keepalive task (`async_track_time_interval`).
-
-`initialize_lite()` is shared between the real setup path and the config flow.
-It deliberately does **not** translate `UnexpectedResponse`: the config flow has
-its own handler that shows a TELUS-specific error string, while `initialize()`
-translates `UnexpectedResponse` → `ConfigEntryNotReady` for its setup-only
-callers.
+`TelusHub.initialize()` runs the vendored `AlarmHub.initialize()` and records a
+success as the first healthy auth reading. The vendored hub builds the library's
+bridge object with a **session of its own from Home Assistant's factory** (the
+sign-in needs an isolated cookie jar), the stored trusted-device token, and
+`telus=True` when the entry's data carries `provider: telus`. Signing in and the
+first full device load share one bound of 300 s.
 
 ### Device pruning and virtual devices
 
-The device-reconciliation pass removes HA devices that the pyalarmdotcomajax
-library no longer reports. It makes **one decision per device, after
-inspecting all of its identifiers**, and only ever removes a device the
-library owns: one whose identifier looks like an Alarm.com id
-(`<unit>-<n>`, with optional `_debug`/`_malfunction` style suffixes stripped
-by regex) **and** which carries one of the manufacturer stamps the
-library-backed registrations put on their devices (`Alarm.com` from
-`base_device.py` and the partition registration, `Skybell` from the virtual
-camera device; `LIBRARY_DEVICE_MANUFACTURERS` in `const.py`, shared by the
-stamps and the gate). The id alone cannot tell the library's devices apart
-from this fork's own: the bridge-served cameras (`camera.py`) and the paired
-Bluetooth arming phones (`arming_devices_coordinator.py`) are registered
-under the account's Alarm.com device id, in the same `<unit>-<n>` namespace
-as every sensor and partition, and the library never lists them. Every device
-this fork registers itself (those cameras and phones, the Activity device, the
-"integration" service device) carries another stamp or none and is always
-kept, whatever its id looks like. The stamp is checked at the removal
-decision, after the identifier loop has run for every device of the entry:
-that loop also records which library ids already have a device, which the
-Skybell pass below reads, so a camera the library and the bridge both report
-keeps its one device instead of gaining a virtual one on every setup.
+Nothing sweeps the device registry at setup. Two things remove a device:
+
+- **The hub, when Alarm.com stops listing it.** The library publishes a
+  deleted-resource event only after several refreshes in a row without the
+  device. The hub then removes the registry device, and its entities with it,
+  unless the device is a service device or is bridge-owned (see [The
+  fences](#the-fences)).
+- **The owner, from the device page** (next section).
+
+There are no virtual devices: every registered device is a library resource, a
+bridge camera, a paired phone, or one of this project's two own devices (the
+Activity device and the service device).
+
+Setup registers, before it forwards the platforms, every **partition's
+device** (identifier and name only; the vendored platform fills in the rest)
+and the **"TELUS Smart Home Integration" service device**. Other devices link
+to a parent by registry id (`via_device_id`: Alarm.com devices through the
+vendored entity base, paired phones to the service device), the id is looked up
+when the entity is built, and the platforms are set up concurrently -- so the
+anchors have to exist first or the first platform's devices would come up
+unlinked. Each platform's own `DeviceInfo` for the same identifier lands on the
+same device and merges its details.
 
 ### Deleting a device from its page
 
-The prune pass never touches the devices this fork registers itself, so a
-bridge-served camera the bridge stops listing (a doorbell moved to another
-platform, say) stays in the registry with every entity unavailable. Home
+A bridge-served camera the bridge stops listing (a doorbell moved to another
+platform, say) stays in the registry with every entity unavailable, and so
+does a retired Alarm.com device whose removal the hub did not see. Home
 Assistant only shows the device page's Delete button when the integration
 implements `async_remove_config_entry_device`; `__init__.py` does, and
 answers yes only when **nothing in the loaded entry still reports the
-device**: not the library's device tree (zones, partitions, Skybell cameras),
-not the bridge camera coordinator, not the paired-phone coordinator, and
-never the fork's own service and activity devices. Any device still reported
-answers no, because its platform would recreate it on the next poll. The
-comparison strips the attribute suffixes an identifier may carry
-(`<id>_debug`, `<id>_malfunction`) and uses the bare Alarm.com id. A device
+device**: not the library (any resource it holds, the system itself), not the
+bridge camera coordinator, not the paired-phone coordinator, and never this
+project's own service and activity devices. Any device still reported
+answers no, because its platform would recreate it on the next update. A device
 with no identifier of this domain is not ours to keep, and an entry that is
 not loaded protects nothing (the button is never offered in that state; the
 hook still must not raise).
 
-What a wrongly pruned device costs, for the record: its platform re-registers
-it moments later and Home Assistant restores the device's registry id, area,
+What a wrongly removed device costs, for the record: its platform re-registers
+it on the next update and Home Assistant restores the device's registry id, area,
 labels, user-given name, creation time and disabled state from the
 deleted-device record, and restores each entity on it (entity id, registry
 id, area, name, icon, labels, enabled/hidden state, options) from the entity
 registry's deleted-entity record. Nothing user-set is lost. What happens is a
-registry save per setup, a remove-then-create of the device and of every
+registry save, a remove-then-create of the device and of every
 entity on it (their states leave and re-enter the state machine, with the
-registry events that implies), and one misleading "no longer present on
-Alarm.com" INFO line per device per boot and reload.
+registry events that implies), and one misleading "no longer lists" INFO line.
 
 The registry's deleted-device records are left alone: they are an internal
 container of the registry with no public API, and Home Assistant restores a
@@ -284,265 +365,280 @@ identifiers is registered again (a sensor removed from Alarm.com and re-added
 gets its customisations back), then expires records orphaned by a removed
 config entry on its own schedule.
 
-Skybell cameras are created as **virtual devices** in the registry (model
-`Skybell HD`, manufacturer `Skybell`). These represent the *configuration*
-surface (the switch/select/number config entities); live video for cameras is
-handled by the camera bridge, not by these virtual devices.
-
-Setup then registers, before it forwards the platforms, every **partition's
-device** (name from the account, manufacturer `Alarm.com`) and the **"TELUS
-Smart Home Integration" service device**. Every other device links to one of
-those two by registry id (`via_device_id`: Alarm.com devices to their
-partition, paired phones to the service device), the id is looked up when the
-entity is built, and the platforms are set up concurrently -- so the anchors
-have to exist first or the first platform's devices would come up unlinked.
-Each platform's own `DeviceInfo` for the same identifier lands on the same
-device and merges its details.
-
 ### `async_unload_entry`
 
-1. Pop the controller from `hass.data` and `await controller.stop()`.
-   `controller.stop()` stops the keepalive, stops the websocket, **and releases
-   the aiohttp session** (`release_websession()`, which calls `detach()`).
-   The controller creates that session itself with `auto_cleanup=False`, so
-   releasing it on unload leaves no session behind per reload. It is released,
-   never closed: Home Assistant builds every session on one process-wide
-   connector and warns when an integration closes one, because that would
-   close the connector for every integration (backlog E108).
-2. `async_unload_platforms(config_entry, PLATFORMS)`.
+1. Pop the entry's data from `hass.data` and unload the auto-off manager.
+2. `await hub.close()`, the vendored close: cancel a reconnect in progress,
+   stop the refresh timer and the update listener, close the library session,
+   then `async_unload_platforms` for the platform list `hub.py` made this
+   integration's. The library **releases** a session it got from Home
+   Assistant's factory and never closes it: Home Assistant builds every session
+   on one process-wide connector and warns when an integration closes one,
+   because that would close the connector for every integration (backlog E108).
 3. If no config entries remain (excluding the `clip_view_registered` sentinel),
    remove all three shared services: `speak`/`stop_speaking`, `bypass_sensors`,
    and `unpair_arming_device`.
 
+`TelusHub.async_shutdown()` is the first half of that close without the
+platform unload, for a setup that fails before any platform was forwarded.
+
 ### Config-entry migrations
 
-`async_migrate_entry` migrates older entries forward. All migrations concern the
-arming-mode options; credentials and other data are untouched.
+`async_migrate_entry` brings an older entry to version **5.2** in two layers.
+The major version is the vendored integration's and its steps are run as they
+are; the minor version is this project's. An entry newer than 5 is refused and
+left untouched.
 
-| From → To | What changes |
-| --- | --- |
-| v1 → v2 | Introduce `use_arm_code` boolean; normalize `arm_code` to a string |
-| v2 → v3 | Expand the old single force-bypass/silent/no-entry-delay settings into per-mode `arm_home` / `arm_away` / `arm_night` lists; purge deprecated keys |
-| v3 → v4 | Drop the deprecated keys entirely; rename list members to the explicit `force_bypass` / `silent_arming` / `no_entry_delay` constants |
+| From → To | Layer | What changes |
+| --- | --- | --- |
+| v1 → v2 | vendored | Introduce `use_arm_code` boolean; normalize `arm_code` to a string |
+| v2 → v3 | vendored | Expand the old single force-bypass/silent/no-entry-delay settings into per-mode `arm_home` / `arm_away` / `arm_night` lists; purge deprecated keys |
+| v3 → v4 | vendored | Drop the deprecated keys entirely; rename list members to the explicit `force_bypass` / `silent_arming` / `no_entry_delay` constants |
+| v4 → v5 | vendored | Drop the `update_interval` and `ws_reconnect_timeout` options, which configured a polling design the vendored hub does not have |
+| 5.1 → 5.2 | this project | Stamp `provider: telus` into the entry's data; carry the registry over (below) |
+
+Credentials, the trusted-device token, the clip-link secret, the arm code and
+the doorbell call options are untouched by every step.
+
+The 5.2 step exists for an entry made by a 1.x release of this integration,
+whose Alarm.com entities were built on an older library:
+
+- **`provider: telus`.** Without the key the vendored hub signs in to Alarm.com
+  itself, with TELUS credentials.
+- **Unique-id renames.** The vendored platforms build a sub-entity's unique id
+  from its display name where 1.x used a key. `<id>_malfunction` becomes
+  `<id>_Malfunction` (binary sensors) and `<id>_debug` becomes `<id>_Debug`
+  (buttons), in the registry, so the entity keeps its entity id, history and
+  place in dashboards. A rename is skipped, with a warning, if an entity with
+  the new id already exists. Main entities (`<id>`) are spelled the same in
+  both and need nothing.
+- **Removals.** Entities with no successor in the same domain are removed:
+  `<id>_battery` binary sensors (battery state is now two sensors per device,
+  level and status), and the doorbell settings entities 1.x created from a
+  library extension that no longer exists (`_led_brightness` numbers, the chime,
+  motion-sensitivity and LED-colour selects, the `_outdoor_chime_onoff`
+  switch). The patterns are anchored to the Alarm.com id shape, so this
+  project's bridge-served settings entities in the same domains are untouched.
+
+The registry step runs in the migration, which Home Assistant finishes before
+it sets up any platform: an entity still carrying its old id when its platform
+came up would be created a second time under the new one, and the original left
+behind dead.
+
+**There is no way back in place.** An entry at 5.2 cannot be loaded by a 1.x
+release. Returning to one needs the copies of `core.config_entries`,
+`core.entity_registry` and `core.device_registry` from Home Assistant's
+`.storage` taken before the update.
 
 ---
 
 ## The update model
 
-The integration is **push-first with a polling fallback**.
+The integration is **push-first with a refresh as the safety net**. No
+`DataUpdateCoordinator` polls Alarm.com.
 
-- **Polling fallback.** The main `DataUpdateCoordinator` calls
-  `controller.async_update()` every `update_interval` seconds (default **300 s /
-  5 min**). Values below 300 s risk Alarm.com rate-limiting a live account.
-- **Push.** A single websocket to Alarm.com receives real-time device pushes.
-  When a push arrives, the library updates its in-memory device objects and the
-  integration notifies coordinator listeners so entities re-read immediately,
-  with no extra API calls.
+- **Push.** A single websocket to Alarm.com receives real-time device events.
+  The library applies each to its in-memory resources and publishes it on its
+  event broker; every vendored entity subscribes to its own resource and writes
+  its state when an event for it arrives, with no extra API calls.
+- **Full refresh.** Every `full_state_poll_interval` minutes (default and
+  minimum **5**) the hub re-reads every resource. Values below that risk
+  Alarm.com rate-limiting a live account, and the options form does not accept
+  them.
+- **Reconcile.** The library also re-reads device state shortly after moments
+  when an event may have been lost, coalescing a burst of such requests into
+  one fetch.
 
-Both matter because the Alarm.com server closes the push websocket roughly every
-5–6 minutes (a token lifetime, not an idle timeout a ping alone can defeat).
-Reconnecting fast keeps push up most of the time; polling at 5 minutes bounds how
-stale a change landing in the reconnect gap can get.
+All three matter because the Alarm.com server closes the push websocket roughly
+every 5–6 minutes (a token lifetime, not an idle timeout a ping alone can
+defeat), and websocket events are deltas with no replay.
 
 ### Websocket monitor and reconnect
 
-`async_start_websocket_monitor()` runs forever as a tracked background task. Each
-cycle:
+The library owns the socket and reconnects it. The wait before an attempt is
+`10 s × consecutive attempts × a random factor`, capped at five minutes, with
+the two additions of the reconnect patch: a 2 s floor, and a separate backoff
+(30 s, doubling, to five minutes) for connections that are closed within 30 s
+of opening. The attempt count resets when a connection is established.
 
-1. Clear the close event and `start_websocket(self._ws_state_handler)`.
-2. Wait for the socket to close, but **bound the wait only while pre-`RUNNING`**
-   (`WEBSOCKET_START_TIMEOUT_SECONDS` = 60 s). `start_websocket()` only spawns a
-   task; if that task dies before reaching `ws_connect`, no state callback fires
-   and the state stays `STARTING`; an unbounded wait would then block forever
-   and silently kill real-time updates. Once `RUNNING`, a healthy connection may
-   stay open indefinitely and is never torn down on a timer.
-3. On close (unless state is `STOPPED`), sleep `ws_reconnect_timeout` seconds
-   (default **30 s**, configurable) and loop.
+The hub reacts to the socket's state:
 
-The whole loop is wrapped so that any unexpected exception is logged loudly and
-retried rather than silently ending real-time updates for the rest of the HA
-session. `asyncio.CancelledError` is re-raised (clean shutdown).
+- **Reconnected after having been reported dead:** one full refresh. Anything
+  Alarm.com pushed while the socket was down is gone, and this closes the blind
+  window without waiting for the next periodic refresh.
+- **Dead** (the library gave up on the connection): entities become
+  unavailable, the Auth Health sensor reads `telus_error`, and the hub starts
+  its own reconnect: up to 5 attempts, waiting `30 s × attempt number` before
+  each, every attempt closing the session, signing in again and restarting the
+  event monitor. A credential failure during one reloads the entry, which
+  leads to reauth. If all five fail, the entry is reloaded.
 
-The state handler (`_ws_state_handler`) also triggers a one-shot
-`async_request_refresh()` on each **reconnect** (not the initial connect; setup
-has just polled). Anything Alarm.com pushed while the socket was down is gone
-(it does not replay), so this refresh closes the blind window at ~1 second of
-cost instead of a full poll interval.
+The hub wraps the library's `ws_connect` to default `heartbeat=60` seconds.
+aiohttp then sends a WS ping every 60 s and fails fast if the pong is missing,
+which detects a silently dropped connection promptly.
 
-### Keepalive
-
-A 60-second task (`KEEP_ALIVE_INTERVAL_SECONDS`) calls the library's
-`keep_alive()`. Failures (including plain network blips, which are not
-`AlarmdotcomException` subclasses) are swallowed at debug level: a degraded
-session is caught and correctly surfaced by the next coordinator refresh, so the
-keepalive does not need to spam an uncaught-exception traceback every 60 s.
-
-### Runtime patches: what they fix
-
-These three patches exist because the stock library, driven by TELUS's server,
-left real-time updates dead much of the time. Each is a generic fix any user of
-this integration relies on.
-
-#### `telus_auth_patch`: TELUS SSO
-
-Replaces `AlarmController.async_login` with a handshake against TELUS's identity
-gateway, and re-points the library's base URLs at TELUS. See [TELUS SSO
-authentication](#telus-sso-authentication).
-
-#### `telus_ws_heartbeat_patch`: keep the idle socket alive
-
-The library calls `ws_connect()` with **no heartbeat**, so the websocket carries
-zero traffic between pushes. The server drops idle sockets after ~5 minutes,
-after which the integration waits a further reconnect timeout, leaving push dead
-much of the time and state changes stuck behind the slow REST poll.
-
-The patch wraps the session's `ws_connect` to default `heartbeat=55` seconds.
-aiohttp then sends a WS ping every 55 s (well inside the ~5-minute window) and
-fails fast if the pong is missing, which both defeats the idle drop and detects
-dead connections promptly. A per-session flag (`_telus_hb_patched`) makes the
-wrap idempotent.
+The URL form the vendored library connects with (`/?f=1&auth=<token>`) is
+accepted on a live TELUS account: a connection made with it stays up. The
+planned replacement at 4m30s has not been watched on this account.
 
 > A documented dead end: the live portal connects with extra query params
-> (`?f=1&…&ver=A`) that the library omits. Mirroring them was **rejected** by the
-> server: the socket reached `RUNNING` and closed ~1 ms later, every time. Do
-> not "fix" the endpoint to match the browser capture.
+> (`?f=1&…&ver=A`). Mirroring them in full was **rejected** by the server on the
+> reference account: the socket reached `RUNNING` and closed ~1 ms later, every
+> time. The reconnect patch's short-lived-connection backoff is what bounds the
+> cost if a URL form is refused that way.
 
-#### `telus_ws_push_patch`: resilience + push-to-HA refresh
+### A refresh that fails
 
-Wraps the library's `_async_handle_message` to fix two defects that sat between a
-device changing and HA showing it:
+The periodic refresh distinguishes three outcomes, which `TelusHub` also
+records for the Auth Health sensor:
 
-1. **A library crash killed the connection.** The library's message handler
-   could hit an `UnboundLocalError` on an unrecognized device (one absent from
-   its registry, e.g. a bridge-served doorbell camera, id like
-   `<unit>-<device>`). The exception propagated out of the read loop and dropped
-   the socket. Because such a device emits events regularly, real-time updates
-   were dead much of the time. The wrapper **swallows per-message errors** so one
-   unprocessable message can never end the connection.
-2. **Nothing refreshed HA after a push.** The library applied each message to its
-   in-memory objects (which entities read live), but no listener was notified, so
-   even a successfully-processed push was invisible until the next poll. The
-   wrapper **notifies every registered coordinator's listeners** after each
-   message. Coordinators are held in a `weakref.WeakSet` (so a reloaded/removed
-   entry's coordinator can be collected); the main coordinator registers itself
-   via `register_coordinator()` in `controller.initialize()`. Notifying only
-   re-reads objects already in memory: no extra API requests, no rate-limit
-   contribution.
+| Refresh ends in | Hub | Auth Health |
+| --- | --- | --- |
+| success | entities available | `ok`, `last_success` updated |
+| `NotAuthorized` (an endpoint this login may not use) | nothing; the session is fine | unchanged |
+| any other authentication error | entities unavailable; reconnect (sign in again), at most once per ten minutes | `reauth_required` |
+| anything else (timeout, server error) | logged; retried at the next interval | `telus_error` |
+
+A dead event connection shows as `telus_error` only while the state is `ok`:
+it never hides a `reauth_required`, and the connection coming back does not
+clear one.
 
 ---
 
 ## TELUS SSO authentication
 
-`telus_auth_patch` reverse-engineers TELUS's browser login (TELUS Smart Home is a
-white-labeled Alarm.com dealer portal). The REST/websocket API is identical to
-Alarm.com's; only the login handshake differs. The replacement
-`async_login`:
+TELUS Smart Home is a white-labeled Alarm.com dealer portal. The REST/websocket
+API is identical to Alarm.com's; only the login handshake differs. The vendored
+library carries that handshake itself and uses it when the bridge object is
+built with `telus=True`, which the hub does for an entry whose data has
+`provider: telus`:
 
-1. Clears the session cookie jar (TELUS rejects a login if stale session cookies
-   are present, important for re-login on session expiry; the dedicated session
-   makes wiping safe).
-2. **POST** `smarthome_login_v1`: submit credentials.
-3. **POST** `flows/login?acr=…`: complete the login flow (must send an explicit
-   empty JSON body; a bodiless POST 415s).
-4. **GET** the OAuth2 authorization endpoint with `allow_redirects=True` and
-   follow the full redirect chain, which lands on the page that sets the real
-   dealer-portal session cookie.
-5. Extract the anti-forgery (`afg`) cookie, then (unchanged from upstream) fetch
-   identity/profile info (provider name, user id, email, session refresh
-   interval, keepalive URL, Celsius preference).
-6. Check whether OTP is required. This white-label deployment generally doesn't
-   expose Alarm.com's native 2FA engine at this endpoint (auth already happened at
-   TELUS's gateway), so any failure of the 2FA check is treated as "no 2FA
-   needed" rather than a fatal error. An error body from that endpoint (this
-   deployment answers a JSON:API `423` on every login) is recognised by the patch
-   before the library's handler sees it, so it is one INFO line naming the
-   status, never the ERROR-with-traceback the library's handler would log first.
+1. **GET** the portal's `web/Default.aspx`. Landing on the dashboard means the
+   session is already signed in and nothing more is sent. Otherwise the request
+   must land on the My TELUS login page, whose `goto` parameter carries the
+   authorization URL; a different page, or an authorization URL whose callback
+   is not the portal's `web/api/TokenSso.ashx`, is `UnexpectedResponse`.
+2. **POST** the credentials to the My TELUS password flow.
+3. **POST** the session check, with the `acr` value from the authorization URL
+   and no body.
+4. **GET** the authorization URL and follow the redirect chain, which must end
+   on the portal dashboard.
+5. Load the account's identity and profile information, as for Alarm.com.
 
-Two important behaviors:
+How each failure is classified:
 
-- **Transient vs. credential errors.** `AuthenticationFailed` (→ reauth) is
-  raised for exactly one thing: the identity gateway explicitly rejecting the
-  credentials in step 1. Everything else -- a `429`/`5xx` from the gateway, a
-  failed flow completion (step 2), an SSO handoff that lands on the wrong page
-  (step 3), a malformed identity response (step 4), or any network error -- is
-  `UnexpectedResponse`/`ClientError` → `ConfigEntryNotReady`, HA's
-  auto-retried state, because once step 1 has accepted the password no later
-  failure can mean the password is wrong. Confirmed live twice: a `429` storm
-  after a day of frequent restarts, and a VM boot that raced DNS -- both
-  previously locked the integration behind a needless manual reauth that
-  re-entering the (correct) credentials was never going to fix.
-- **Base URL re-pointing.** `URL_BASE` is patched to the TELUS host, but that
-  only covers URLs the library *formats* at call time. The camera-settings
-  extension bakes a fully-qualified Alarm.com URL into a class attribute at its
-  own import time, so its `ENDPOINT` host is rewritten in place; otherwise every
-  Skybell config option (the switch/select/number platforms) would silently talk
-  to the wrong host.
+| Where | Status | Raised | Home Assistant |
+| --- | --- | --- | --- |
+| step 2 | `400`, `401`, `403`, `423` | `AuthenticationFailed` | reauth |
+| steps 2–4 | `429`, `5xx` | `ServiceUnavailable` | retry |
+| step 3 | `400`, `401`, `403` | `UnexpectedResponse` | retry |
+| step 4 | not `200`, or not the dashboard | `UnexpectedResponse` | retry |
+| any | other unexpected status | `UnexpectedResponse` | retry |
 
-> **Caveat:** the patch does not handle an MFA/OTP challenge at TELUS's own
-> gateway. None was observed in the captured login; if TELUS enables gateway 2FA
-> later, the patch will need extending. The SSO handoff step explicitly raises a
-> descriptive `AuthenticationFailed` ("possibly an MFA challenge this patch
-> doesn't handle yet") if the redirect chain doesn't land on the expected page.
+**Only step 2 is a verdict on the credentials.** Once TELUS has accepted the
+password no later failure can mean the password is wrong, and reporting one as
+bad credentials puts the entry in "reauthentication required", which Home
+Assistant never retries on its own: every entity stays down until someone
+re-enters credentials that were correct all along. The step 3 refusal and the
+step 4 wrong landing are what the sign-in classification patch changes; the
+parent raises `AuthenticationFailed` for both.
+
+Verified against a live TELUS account with the vendored library on its own,
+outside Home Assistant: this sign-in sequence as a whole, the bodiless session
+check included, and that the library reports the panel, the zone sensors and
+the lock under the unique ids an existing registry holds. Not yet observed: a
+running Home Assistant migrating an existing entry (backlog E116).
+
+> **Caveat:** a verification-code challenge at TELUS's own gateway is not
+> handled. The library's verification-code steps are Alarm.com's; whether a
+> TELUS account ever reaches them is unknown.
 
 ---
 
 ## Config flow
 
-`config_flow.py` implements the UI-driven setup, reauth, reconfigure, and
-options flows.
-
-The options flow's final step, **Doorbell Call**, configures the ring-to-phone feature: the enable toggle, the VoIP.ms sub-account and the number to call. On save it writes the camera bridge's `call_settings.json` and pushes `/control/call/settings`, the same shared-dir + live-push channel the TELUS credentials use, so the bridge needs no hand-edited env for it.
+`config_flow.py` subclasses the vendored config flow (`TelusFlowHandler`) and
+options flow (`TelusOptionsFlowHandler`). Signing in, the verification-code
+steps and the arming options are the vendored code; the subclasses change what
+a TELUS install with a camera bridge needs changed, and never edit the vendored
+module. The vendored class registers itself for the domain when its module is
+imported; the subclass, declared for the same domain afterwards, replaces that
+registration.
 
 ### Initial setup (`async_step_user`)
 
-Prompts for username/password (both trimmed of whitespace to guard against a
-pasted trailing newline). Builds a throwaway controller and calls
-`initialize_lite()`. Outcomes:
+Prompts for username and password. The override, before handing over to the
+vendored step:
+
+- closes the library bridge the previous attempt created, so retyped passwords
+  do not leave sessions behind;
+- trims both fields of whitespace (a pasted trailing newline is otherwise a
+  silent "wrong password");
+- forces `provider: telus`, and removes the provider field from the form the
+  vendored step returns. The vendored form offers a provider choice that
+  defaults to Alarm.com.
+
+The vendored step builds a library bridge and signs in. Outcomes:
 
 | Exception | Result |
 | --- | --- |
-| `OtpRequired` | → OTP method selection step |
-| `ConfigureTwoFactorAuthentication` | abort `must_enable_2fa` |
-| `TimeoutError` / `ClientError` / `CancelledError` / `ConfigEntryNotReady` | error `cannot_connect` |
-| `UnexpectedResponse` | error `telus_sso_error` (a TELUS-side change, not a bad password) |
-| `ConfigEntryAuthFailed` | error `invalid_auth` |
-| `AlarmdotcomException` | error `unknown` |
+| `OtpRequired` | → verification method selection step |
+| `MustConfigureMfa` | abort `must_enable_2fa` |
+| `TimeoutError` / `ClientError` / `ServiceUnavailable` / `UnexpectedResponse` / `NotAuthorized` | error `cannot_connect` |
+| `AuthenticationFailed` | error `telus_invalid_auth` |
+| anything else | error `unknown` |
 | success | → final step |
-
-Each login attempt builds a fresh controller with its own session; the flow
-closes the previous attempt's session (`_async_close_controller`) before
-replacing it, so retyped passwords / reauth / reconfigure don't leak sessions.
 
 ### OTP steps
 
-`async_step_otp_select_method` and `async_step_otp_submit` handle two-factor when
-required. If the app method is the only enabled one, it is used without
-prompting. On success the two-factor cookie is stored in the entry data. These
-steps exist for completeness; TELUS's white-label deployment typically does not
-surface 2FA (see [TELUS SSO](#telus-sso-authentication)).
+`async_step_otp_select_method`, `async_step_otp_app_submit` and
+`async_step_otp_submit` handle a verification code when the sign-in asks for
+one. If the authenticator app is the only enabled method, it is used without
+prompting; choosing SMS or email requests a code, and the submit form can
+request another. On success the trusted-device token is stored in the entry
+data (key `2fa_cookie`). These steps are the vendored ones, unchanged.
 
 ### Final step (`async_step_final`)
 
-- Title is `<provider>:<user_email>` (or the generic name for imports).
-- **Unique ID is the account email.** This prevents onboarding the same account
-  twice and guards reauth/reconfigure against silently repointing an existing
-  entry at a different account (`_abort_if_unique_id_mismatch`, gated so a
-  pre-migration entry without a unique id isn't spuriously rejected on its first
-  reauth).
-- For an existing entry (reauth/reconfigure) it syncs bridge credentials (below),
-  closes this flow's controller, and calls `async_update_reload_and_abort` with
-  **`data_updates=`, not `data=`**. `data=` would replace entry data wholesale,
-  dropping `clip_link_secret`; `data_updates=` merges, preserving the
-  never-rotate invariant.
+The vendored step looks up the active system and either creates the entry or
+updates the existing one. The overrides around it:
+
+- **Unique ID is the account email.** The vendored step passes the system id to
+  `async_set_unique_id`; the override substitutes the email the library signed
+  in as. Every entry of this integration is keyed that way. It prevents
+  onboarding the same account twice (abort `already_configured`).
+- **An existing entry is merged into, not replaced.** The vendored step calls
+  `async_update_and_abort(entry, data=<credentials>)`, and `data=` replaces
+  entry data wholesale, dropping `clip_link_secret`. The override turns it into
+  `data_updates=`, which merges, preserving the never-rotate invariant.
+- **A different account is refused.** If the entry has a unique id and the
+  sign-in was as another account, the flow aborts with `unique_id_mismatch` and
+  changes nothing. An entry with no unique id gets the email stamped instead.
+- **The bridge is told, and only on success.** After an abort with
+  `reauth_successful` or `reconfigure_successful`, the new credentials are
+  synced to the camera bridge (below). Not on a new entry, and not on a
+  wrong-account abort: the bridge is never handed a password that did not work.
+- **The flow's library bridge is closed** when the flow ends, including when it
+  ends by the "already configured" abort. The bridge that serves the entry is a
+  different one, created by entry setup.
 
 ### Reauth and reconfigure
 
 - **Reauth** (`async_step_reauth` → `reauth_confirm` → `async_step_user`) is
-  triggered by an API auth failure.
+  triggered by an API auth failure. The override signs in with the
+  trusted-device token the entry already holds; the vendored flow starts every
+  reauthentication without it, which asks an account with two-step verification
+  for a new code although its device is still trusted.
 - **Reconfigure** (`async_step_reconfigure`) is reachable from the integration
   card's three-dot menu and lets the user update username/password in place
-  without deleting/recreating the entry (entities and devices are preserved). The
-  password field is never pre-filled.
+  without deleting/recreating the entry (entities and devices are preserved).
+  It is the same sign-in applied to the existing entry. Neither field is
+  pre-filled.
+
+For both, the provider is taken from the entry. The migration always writes it;
+should an entry lack it all the same, the override writes `provider: telus`
+into the entry *before* anything is sent, because the vendored step would
+otherwise sign in to Alarm.com itself with TELUS credentials.
 
 ### Camera-bridge credential sync
 
@@ -567,147 +663,94 @@ See [camera-bridge.md](camera-bridge.md) for the bridge side of this handshake.
 
 ### Options flow
 
-Two screens (`async_step_init` → `async_step_modes`):
+Four screens (`async_step_init` → `async_step_modes` → `async_step_polling` →
+`async_step_call`). The first two are the vendored ones; the vendored third is
+replaced, and the fourth is this project's.
 
-| Option | Meaning | Default |
-| --- | --- | --- |
-| `arm_code` | Optional code required for arm/disarm/lock (enter `CLEAR!` to clear) | empty |
-| `update_interval` | REST poll interval, seconds | 300 |
-| `ws_reconnect_timeout` | Websocket reconnect delay, seconds | 30 |
-| `arm_home_options` | Multi-select of Force Bypass / Arm Silently / No Entry Delay | `[]` |
-| `arm_away_options` | Same, for arm-away | `[]` |
-| `arm_night_options` | Same, for arm-night | `[]` |
+| Screen | Option | Meaning | Default |
+| --- | --- | --- | --- |
+| `init` | `arm_code` | Optional code required to arm/disarm; a separate "remove saved code" toggle clears it | empty |
+| `modes` | `arm_home_options` | Multi-select of Force Bypass / Arm Silently / No Entry Delay | `[]` |
+| `modes` | `arm_away_options` | Same, for arm-away | `[]` |
+| `modes` | `arm_night_options` | Same, for arm-night | `[]` |
+| `polling` | `full_state_poll_interval` | Minutes between full refreshes, 5 to 60 | 5 |
+| `call` | `call_enabled`, `call_sip_server`, `call_sip_account`, `call_sip_password`, `call_did`, `call_target` | The ring-to-phone feature | off / empty |
 
-> The options flow deliberately does **not** assign `self.config_entry`: recent
-> HA core made it a read-only property; assigning to it raised `AttributeError`
-> and broke the options flow entirely.
+The vendored `polling` screen offers four settings, three of which configure
+vendored features this integration does not run (the activity poll and the
+browser-side cameras) and allows a refresh interval down to one minute. The
+override shows the one setting that applies, with a floor of five.
+
+The **Doorbell Call** screen configures the ring-to-phone feature: the enable
+toggle, the VoIP.ms sub-account and the number to call. On save it writes the
+camera bridge's `call_settings.json` and pushes `/control/call/settings`, the
+same shared-dir + live-push channel the TELUS credentials use, so the bridge
+needs no hand-edited env for it.
 
 ---
 
 ## Entity platforms
 
-`PLATFORMS` (from `const.py`) lists all 13:
+`PLATFORMS` (from `const.py`) lists all 14:
 
 | Platform | Backed by | Devices / capabilities exposed |
 | --- | --- | --- |
-| `alarm_control_panel` | library partitions | Arm home/away, arm night (if supported), disarm; arming/disarming transitional states; `uncleared_issues` attribute |
-| `binary_sensor` | library sensors + water sensors, plus virtual attribute entities + the stream-health coordinator | Door / window / motion / smoke / CO / glass-break (vibration) / moisture / freeze / safety states; plus per-device **Malfunction** and **Battery** diagnostic sensors; plus the **Camera bridge** connectivity diagnostic on the integration service device (bridge-backed; see [Stream health and bridge connectivity](#stream-health-and-bridge-connectivity)) |
-| `lock` | library locks | Lock/unlock with locking/unlocking transitional states; optional code |
-| `cover` | library garage doors + gates | Open/close with opening/closing states; device class garage or gate |
-| `light` | library lights | On/off, brightness (if supported); optimistic state for lights without state tracking |
-| `button` | all stateful devices + bridge cameras | One **Debug** button per device (fires `DEBUG_REQ_EVENT` to dump `debug_data`); **siren start/stop** buttons per camera that supports them (bridge-backed) |
-| `number` | camera config options + bridge cameras | Skybell **brightness** slider/box config option; camera **speaker volume** and **status-LED brightness** (bridge-backed; see [Camera settings, siren and diagnostics entities](#camera-settings-siren-and-diagnostics-entities)) |
-| `switch` | camera config options + bridge automation rules + bridge cameras + arming devices | Skybell binary-chime on/off; **video automation rule** pause/resume; camera **privacy mode**, **indoor chime**, **outdoor tone**, **status LED** and the three **TELUS-app notification** toggles (motion / button press / smart chime); per-phone **Disarm alarm on arrival**; **Panel Bluetooth pairing** (all bridge-backed) |
-| `select` | camera config options + bridge cameras + arming devices | Skybell **adjustable chime** volume and **motion sensitivity**; camera **wired chime type**, **TELUS-app notification format** and **live video resolution**; per-phone **enrolled partition**; **Bluetooth disarm window** (all but the Skybell options bridge-backed) |
-| `climate` | library thermostats | HVAC mode (heat/cool/auto/fan-only/off), setpoints, fan mode, humidity readout |
-| `sensor` | controller + activity coordinator + bridge cameras | **Auth health** diagnostic sensor; **Recent Events** activity-feed sensor; talkdown status/failure sensors; per-camera **signal strength / battery / status** diagnostics and **solar panel** status; per-camera **Stream state**, **Dropped frames** and **Audio state** stream-health diagnostics (bridge-backed) |
-| `camera` | camera bridge | Live RTSP stream + on-demand snapshots (bridge-backed) |
-| `event` | camera bridge | Per-camera video-clip events, a system-wide activity event, and a per-doorbell **button press** event (device class `doorbell`), all bridge-backed |
+| `alarm_control_panel` | vendored; library partitions | Arm home/away/night, disarm, with the per-mode arming options and the optional arm code |
+| `binary_sensor` | vendored; library sensors and water sensors. Plus the stream-health coordinator | Zone states; per-device **Malfunction** and **Bypassed** diagnostics, trouble conditions; plus the **Camera bridge** connectivity diagnostic on the integration service device (bridge-backed; see [Stream health and bridge connectivity](#stream-health-and-bridge-connectivity)) |
+| `lock` | vendored; library locks | Lock/unlock. The lock does not ask for the arm code |
+| `cover` | vendored; library garage doors + gates | Open/close |
+| `light` | vendored; library lights | On/off, brightness where supported |
+| `climate` | vendored; library thermostats | HVAC modes, setpoints, fan mode |
+| `valve` | vendored; library water valves | Open/close |
+| `button` | vendored; library devices and the system. Plus bridge cameras | One **Debug** button per device, system buttons (stop alarms, clear alarms in memory), smoke-sensor clear; **siren start/stop** buttons per camera that supports them (bridge-backed) |
+| `sensor` | vendored; library devices. Plus the hub, the activity coordinator and bridge cameras | Per-device **Battery** level and **Battery Status**, battery summaries, water-meter readings; **Auth health** diagnostic sensor; **Recent Events** activity-feed sensor; talkdown status/failure sensors; per-camera **signal strength / battery / status** diagnostics and **solar panel** status; per-camera **Stream state**, **Dropped frames** and **Audio state** stream-health diagnostics (bridge-backed) |
+| `event` | vendored; light switch paddles. Plus the camera bridge | A **scene** event per light paddle, also offered as device triggers (`device_trigger.py`); per-camera video-clip events, a system-wide activity event, and a per-doorbell **button press** event (device class `doorbell`), all bridge-backed |
+| `number` | bridge cameras | Camera **speaker volume** and **status-LED brightness** (see [Camera settings, siren and diagnostics entities](#camera-settings-siren-and-diagnostics-entities)) |
+| `switch` | bridge automation rules + bridge cameras + arming devices | **Video automation rule** pause/resume; camera **privacy mode**, **indoor chime**, **outdoor tone**, **status LED** and the three **TELUS-app notification** toggles (motion / button press / smart chime); per-phone **Disarm alarm on arrival**; **Panel Bluetooth pairing** |
+| `select` | bridge cameras + arming devices | Camera **wired chime type**, **TELUS-app notification format** and **live video resolution**; per-phone **enrolled partition**; **Bluetooth disarm window** |
+| `camera` | camera bridge | Live RTSP stream + on-demand snapshots |
 
-Most platforms follow the same shape: an `async_setup_entry` that reads the
-controller from `hass.data`, then creates one entity per matching device in
-`controller.api.devices.<collection>`.
+Which Alarm.com device types an account actually gets entities for is decided
+by the vendored platforms and the library, from what the account reports. The
+vendored halves are not described further here: their source under `upstream/`
+is the reference, and it changes with every sync.
 
-### Base device classes
+### Vendored platforms
 
-`base_device.py` provides the shared `CoordinatorEntity` subclasses:
+A platform file with a vendored half calls
+`async_setup_upstream_platform("<platform>", hass, config_entry,
+async_add_entities)`, which fences the vendored module (see [The
+fences](#the-fences)) and runs its `async_setup_entry`. The vendored platforms
+read the hub and the other shared objects from `config_entry.runtime_data`.
 
-- **`BaseDevice`**: holds the library device reference, builds `DeviceInfo`
-  (manufacturer `Alarm.com`, linked to its partition's device by registry id,
-  `via_device_id`, looked up scoped to the config entry only when a real
-  partition id exists and it is not the partition itself; a partition with no
-  registry device yet means no link, logged once per partition per controller
-  rather than once per entity behind it, never a failed platform), and
-  exposes battery-level, battery-alert, and malfunction helpers. It registers an external update callback and, on each
-  coordinator update, re-fetches its device by id. If the device was removed from
-  Alarm.com mid-session it catches `UnkonwnDevice`, marks the entity unavailable
-  (`_device_missing`, since `available` is a property and the `_attr_` shorthand
-  wouldn't take), and keeps serving the last known object rather than freezing
-  updates for *other* entities in the same dispatch cycle.
-- **`HardwareBaseDevice`**: for real hardware (panels, sensors, locks, …). Sets
-  `unique_id` to the device id and exposes a small set of static raw attributes
-  (`state_text`, `mac_address`), also with a removed-device fallback.
-- **`AttributeBaseDevice`**: for derived attribute entities (battery,
-  malfunction, debug). `unique_id` is `<device_id>_<key>`.
-- **`ConfigBaseDevice`**: for configuration-option entities (Skybell settings).
-  `unique_id` is `<device_id>_<slug>`, entity category `CONFIG`.
+Vendored entities are built on `upstream/entity.py`. A device's main entity has
+the bare Alarm.com resource id (`<unit>-<n>`) as its unique id; a sub-entity
+has `<id>_<its display name>` (`<id>_Malfunction`, `<id>_Debug`, `<id>_Battery`,
+`<id>_Battery Status`). Each device links to its parent by registry id
+(`via_device_id`). An entity is available while the hub is: neither a failed
+refresh's authentication error nor a dead event connection outstanding.
 
-`available` on `BaseDevice` combines the coordinator's health with the
-device-still-exists check. Several platforms tighten it further (e.g.
-`binary_sensor` also requires `is_on is not None`, so a stale "closed" is
-reported honestly as unavailable when auth/polling has failed).
+### Number / Select / Switch
 
-### Alarm control panel
-
-Maps the library partition's `state`/`desired_state` to HA's
-`AlarmControlPanelState` via `alarm_state` (the modern property; overriding
-`state` is deprecated). When `state == desired_state` it reports the settled
-state; when they differ it reports `ARMING`/`DISARMING`. `malfunction` yields
-`None` (unknown). Supported features are arm-home + arm-away, plus arm-night when
-the partition supports it. Arm/disarm methods pass the per-mode
-force-bypass/silent/no-entry-delay options and translate `NotAuthorized` into a
-`HomeAssistantError` plus a persistent-notification permission error. An optional
-`arm_code` (numeric → `CodeFormat.NUMBER`, else `TEXT`) is validated client-side.
-
-### Binary sensor
-
-Creates "real" sensors from `sensors` + `water_sensors` (excluding blacklisted
-subtypes and stateless devices), and "virtual" **Malfunction** and **Battery**
-diagnostic sensors from *all* stateful devices. Device class is derived:
-
-- Contact sensors are classified as **door** or **window** by matching the device
-  name against precompiled language patterns (from `device_type_langs.py`);
-  water sensors → **moisture**; smoke/CO/panic/glass-break/motion/freeze map to
-  their obvious classes. The name-matching lists are compiled once into single
-  alternation patterns because `device_class` is read on every state update; a
-  hot path.
-
-### Lock / Cover / Light / Climate
-
-- **Lock**: lock/unlock with `is_locking`/`is_unlocking` transitional states
-  from `state` vs `desired_state`; optional code (`code_format` derived from the
-  configured `arm_code`).
-- **Cover**: garage doors and gates; `CoverDeviceClass.GARAGE` or `.GATE`;
-  open/close with opening/closing states.
-- **Light**: on/off and brightness. Uses the modern `ColorMode` enum (the old
-  `SUPPORT_BRIGHTNESS`/`COLOR_MODE_*` constants were removed from core and would
-  crash every light). Brightness is scaled 0–255 ↔ 0–100. Lights without state
-  tracking use `assumed_state` and optimistic local state.
-- **Climate**: thermostats. `_legacy_refresh_attributes` maps device state to
-  HVAC mode (aux-heat state folds into `HEAT`, since core removed the aux-heat
-  concept), computes setpoints and min/max limits per mode, and sets fan mode.
-  Feature flags and HVAC/fan mode lists are derived from the device's `supports_*`
-  attributes. Setpoint limits are *removed* (not set to `None`) when not
-  applicable, so core's sane defaults apply.
-
-### Number / Select / Switch (Skybell config options)
-
-`number.py`, `select.py`, and the `ConfigOptionSwitch` in `switch.py` iterate a
-camera's library `settings` and create one entity per configuration option of a
-matching type:
-
-| Platform | Config-option types | Notes |
-| --- | --- | --- |
-| number | `BRIGHTNESS` | Slider when both min/max known, else box |
-| select | `ADJUSTABLE_CHIME`, `MOTION_SENSITIVITY` | Options mapped from library enums |
-| switch (`ConfigOptionSwitch`) | `BINARY_CHIME` | On/off chime; refreshes the main coordinator after a change |
-
-These are currently Skybell-specific (noted with TODOs to generalize).
+These three platforms have no vendored half. Every entity in them is
+bridge-served: see [Camera settings, siren and diagnostics
+entities](#camera-settings-siren-and-diagnostics-entities).
 
 ### Button
 
-One diagnostic **Debug** button per stateful device. Pressing it fires
-`DEBUG_REQ_EVENT` with the device id; the listener in `__init__.py` logs that
-device's `debug_data` at warning level, a support aid.
+`button.py` runs the vendored platform and adds the bridge-served camera siren
+buttons. The vendored **Debug** button fires `DEBUG_REQ_EVENT` with the
+resource id; the listener in `__init__.py` answers it (see the setup sequence).
 
 ### Sensor
 
-`sensor.py` provides the **Auth Health** sensor plus the two talkdown sensors
-(see [Talkdown diagnostics](#talkdown-diagnostics)) under a synthetic **"TELUS
-Smart Home Integration"** service device rather than any Alarm.com device; the
-**Recent Events** activity-feed sensor on the **Activity** device it shares
-with the activity event entity; the per-camera diagnostic (signal strength
-/ battery / device status) and solar-panel sensors on the camera devices (see
+`sensor.py` runs the vendored platform, then provides the **Auth Health** sensor
+plus the two talkdown sensors (see [Talkdown diagnostics](#talkdown-diagnostics))
+under a synthetic **"TELUS Smart Home Integration"** service device rather than
+any Alarm.com device; the **Recent Events** activity-feed sensor on the
+**Activity** device it shares with the activity event entity; the per-camera
+diagnostic (signal strength / battery / device status) and solar-panel sensors
+on the camera devices (see
 [Camera settings, siren and diagnostics entities](#camera-settings-siren-and-diagnostics-entities));
 and the per-camera **Stream state**, **Dropped frames** and **Audio state**
 stream-health sensors, also on the camera devices (see
@@ -715,11 +758,13 @@ stream-health sensors, also on the camera devices (see
 The two covered here:
 
 - **`AuthHealthSensor`**: an enum diagnostic sensor
-  (`ok` / `reauth_required` / `telus_error`) reflecting
-  `controller.auth_health`, with `detail` and `last_success` attributes. Lets the
-  user see auth failing from inside HA (history graph) instead of only via the
-  reauth notification or logs. The controller sets these fields in
-  `async_update()`.
+  (`ok` / `reauth_required` / `telus_error`) reflecting `hub.auth_health`, with
+  `detail` and `last_success` attributes. Lets the user see auth failing from
+  inside HA (history graph) instead of only via the reauth notification or
+  logs. It is not polled and has no coordinator: `TelusHub` records how each
+  full refresh ended and whether the event connection is up (see [A refresh
+  that fails](#a-refresh-that-fails)) and calls the entity back when either
+  changes.
 - **`ActivityFeedSensor`**: state is the count of events on the current activity
   page; the full page (with a durable `clip_link` per clip-bearing event) is in
   the `events` attribute for a dashboard card to render as a scrollable feed. The
@@ -733,7 +778,7 @@ The two covered here:
 
 ## Camera and event platforms (bridge-dependent)
 
-Cameras and video-clip events are **not** part of `pyalarmdotcomajax`'s device
+Cameras and video-clip events do **not** come from the vendored library's device
 model. They are served entirely by the [camera bridge](camera-bridge.md), a
 standalone container that owns the TELUS video session, WebRTC (Janus) → RTSP
 transcoding, and its own TELUS camera-list poll. These HA platforms are thin
@@ -993,7 +1038,7 @@ take ~25 s on some models), so a bridge that is *slow* rather than *down*
 costs up to ~55 s per camera and can outlast Home Assistant's 60 s
 platform-setup budget with two cameras, which aborts whichever of
 `button`/`number`/`switch`/`sensor` set up first, taking the Debug buttons, the
-Skybell config entities and the integration diagnostics with it. Not waiting
+vendored battery sensors and the integration diagnostics with it. Not waiting
 turns that into "entities appear a moment later".
 
 The cost of not waiting is that capability-gated entities are **late, not
@@ -1155,7 +1200,7 @@ made here: every write adopts the record the bridge answers with.
   the "Panel Bluetooth pairing" switch and the "Bluetooth disarm window" select.
   Both sit on the integration's **service device**, alongside Auth Health and the
   talkdown sensors: they belong to no phone and no camera, and the alarm panel's
-  own device comes from the `pyalarmdotcomajax` device model, which these
+  own device comes from the vendored library's device model, which these
   bridge-served entities have no handle on and which is not guaranteed to exist.
 
 Three things about them are load-bearing:
@@ -1259,19 +1304,26 @@ gap to fill, not a deliberate omission.
 
 ## Diagnostics
 
-`diagnostics.py` implements `async_get_config_entry_diagnostics`. It returns the
-redacted entry data/options plus a small controller summary
-(`provider_name`, `auth_health`, `auth_health_detail`, `last_auth_success`,
-`coordinator_last_update_success`).
+`diagnostics.py` implements `async_get_config_entry_diagnostics` and
+`async_get_device_diagnostics` by calling the vendored ones and adding to the
+result. The vendored dump holds the entry's data and options, the hub's
+connection health (availability, the active system, the last websocket events
+reduced to four fields each), and the raw resource of every device the library
+holds; the per-device dump is the same, narrowed to the resources behind one
+device. Its `cameras` section reports that there is no camera session, since
+this integration does not open the vendored one. This project adds a `telus`
+section: `auth_health`, `auth_health_detail` and `last_auth_success` from the
+hub.
 
 Redaction is security-critical: `config_entry.data` stores a **plaintext
-username and password** and the bridge credential-sync payload carries the same
-password. `async_redact_data` only redacts by dict key, so `TO_REDACT` covers
-`username`, `password`, `2fa_cookie`, and `arm_code`. Values derived from the
-controller object (e.g. `user_email`) are not dict keys and cannot be caught by
-key-based redaction; `user_email` is therefore **omitted entirely** rather than
-partially masked. A diagnostics dump attached to a bug report must never leak
-these.
+username and password**, and `async_redact_data` only redacts by dict key. It
+happens twice. The vendored list covers the credentials, the trusted-device
+token, the arm code, emails and a set of network and camera-token keys found
+in raw resources. It knows nothing of the keys this project adds to the entry,
+so the whole result is redacted again with `FORK_TO_REDACT`: the clip-link
+signing secret (anyone holding it can mint links that open recorded clips) and
+the SIP server, account, password and both phone numbers of the doorbell call
+feature. A diagnostics dump attached to a bug report must never leak these.
 
 ---
 
@@ -1281,12 +1333,7 @@ From `const.py` (timing and identity):
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `CONF_DEFAULT_UPDATE_INTERVAL_SECONDS` | 300 | Default REST poll (fallback behind push) |
-| `CONF_DEFAULT_WEBSOCKET_RECONNECT_TIMEOUT` | 30 | Default reconnect delay after a socket close |
-| `WEBSOCKET_RECONNECT_BACKOFF_MAX_SECONDS` | 300 | Ceiling on the reconnect delay while connect attempts keep **failing before reaching RUNNING** (`ws_backoff.reconnect_delay`): the first failure of a streak is retried after `QUICK_RETRY_SECONDS` (2 s, never longer than the reconnect timeout), each further consecutive failure doubles the reconnect timeout up to this ceiling, and the counter resets on the first attempt that connects. A healthy socket the server drops on its routine ~6 min cycle keeps the fixed delay. Every attempt costs a REST token fetch, and the failures seen live are TCP connect timeouts to the websocket host arriving in streaks (backlog E106) |
-| `KEEP_ALIVE_INTERVAL_SECONDS` | 60 | Session keepalive interval |
-| `HEARTBEAT_SECONDS` (heartbeat patch) | 55 | Websocket ping interval |
-| `WEBSOCKET_START_TIMEOUT_SECONDS` (controller) | 60 | Pre-`RUNNING` backstop |
+| `DEFAULT_FULL_STATE_POLL_INTERVAL_MINUTES` | 5 | Default, and the options form's minimum, for the full refresh behind push |
 | `CAMERA_DISCOVERY_POLL_INTERVAL_SECONDS` | 60 | Camera-list poll |
 | `VIDEO_EVENTS_POLL_INTERVAL_SECONDS` | 30 | Video-clip / activity poll |
 | `AUTOMATION_RULES_POLL_INTERVAL_SECONDS` | 300 | Automation-rule poll |
@@ -1300,13 +1347,18 @@ From `const.py` (timing and identity):
 Bridge control endpoints all live on `http://127.0.0.1:8199/control/…` (both
 containers run `--network host`, so loopback reaches the bridge). The shared
 directory is HA's `/share/telus_cam_bridge` (mounted into the bridge at
-`/shared`). `hass.data` keys: `DATA_CONTROLLER`, `DATA_CAMERA_COORDINATOR`,
+`/shared`). `hass.data` keys: `DATA_HUB`, `DATA_CAMERA_COORDINATOR`,
 `DATA_ACTIVITY_COORDINATOR`, `DATA_CAMERA_SETTINGS_COORDINATOR`,
 `DATA_ARMING_DEVICES_COORDINATOR`, `DATA_PANEL_BLUETOOTH_COORDINATOR`,
 `DATA_STREAM_HEALTH_COORDINATOR`.
 
-The blacklisted sensor subtypes (`SENSOR_SUBTYPE_BLACKLIST`) (mobile phone,
-panel image sensor, fixed panic) are excluded from entity creation everywhere.
+The timing of the Alarm.com connection itself is not in `const.py`. It lives in
+the vendored code: the hub's websocket heartbeat (60 s), its reconnect schedule
+after a dead connection (5 attempts, `30 s × attempt`), the ten-minute floor
+between sign-ins caused by a refresh's authentication error, and the 300 s bound
+on signing in plus the first device load are constants in `upstream/hub.py`;
+the library's own reconnect waits are in its `websocket/client.py`, where the
+reconnect patch adds its floor and short-lived-connection backoff.
 
 ## Talkdown diagnostics
 

@@ -58,21 +58,30 @@ rather than the instant a device changes.
 **Cause.** The cloud closes the push websocket a few minutes after every
 connect; this is a **server-side token lifetime**, not a bug in this
 integration. A keepalive/heartbeat ping does **not** extend it; the server
-tears the socket down regardless. Between the drop and the next reconnect,
-device states only refresh on the REST poll (`update_interval`, default
-300 s), so a change can take from tens of seconds up to a couple of minutes to
-surface.
+tears the socket down regardless. A change that happens between the drop and
+the next reconnect produces no push at all: websocket events are deltas with no
+replay.
 
 **Fix / design.** The integration is built to ride this out rather than
 prevent it:
 
-- Keep `ws_reconnect_timeout` **low** (30 s) so a dropped socket is
-  re-established quickly.
-- Keep `update_interval` at **300 s**. It is the safety net that fills the
-  reconnect gaps. Lowering it to "get faster updates" is the wrong lever: it
-  increases API rate against a rate-limiting cloud (see
+- The vendored library reconnects on its own. The wait before each attempt
+  grows with consecutive failures and resets once a connection is up; a
+  connection that is closed within 30 s of opening counts as a failure of its
+  own kind and backs off from 30 s, doubling, to five minutes, so a server
+  that accepts the handshake and hangs up at once is not retried every few
+  seconds. There is no option for this.
+- Every reconnect is followed by a re-read of device state, which is what
+  recovers a change made while the socket was down.
+- The periodic full refresh (`full_state_poll_interval`, default and minimum
+  5 minutes) is the safety net behind both. Lowering it to "get faster
+  updates" is the wrong lever, and the options form does not allow going
+  below 5: it increases API rate against a rate-limiting cloud (see
   [rate-limiting](#alarmcom-rate-limiting-http-429)) without fixing the
   underlying drop.
+- While the socket is down the Auth Health sensor reads `telus_error` with the
+  detail "The live update connection is down; reconnecting.", and returns to
+  `ok` when it is back.
 
 **Diagnosis technique.** To tell a **push** apart from a **REST poll** in the
 Home Assistant log: a poll logs *every* device "Updated …" in the same
@@ -272,7 +281,7 @@ which takes one camera down while the other streams.
 - **Do not tight-retry.** Back off; let the restart guard provide the floor for
   the process-death paths.
 - **Don't increase your own request rate to compensate for slow updates.**
-  Lowering `update_interval` or the event poll to "catch up" trades directly
+  Lowering the full refresh interval or the event poll to "catch up" trades directly
   against 429 exposure. Keep the poll at its default and accept the push design
   above. The account's steady-state budget is what causes the block in the
   first place: the camera-settings poll is 600 s because it is seven website
@@ -281,9 +290,10 @@ which takes one camera down while the other streams.
   coordinator pauses for the bridge's `Retry-After` instead of re-polling into
   it (backlog E105).
 
-> On the integration side, wrong-password vs. MFA-challenge vs. server-error is
-> deliberately differentiated at the *exception-type* level
-> (`invalid_auth` / `telus_sso_error` / `cannot_connect`), **not** by
+> On the integration side, wrong-password vs. server-error is deliberately
+> differentiated by the HTTP status of each sign-in step and the exception type
+> it maps to (`telus_invalid_auth` / `cannot_connect` in the config flow; reauth
+> vs. retry at setup), **not** by
 > inspecting the cloud's actual response bodies; doing the latter safely would
 > require deliberately triggering those responses against a live account, which
 > risks exactly the rate-limiting/lockout described here.
@@ -1567,12 +1577,12 @@ followed by `ConfigEntryError: Failed to set up the telus_smarthome_alarmdotcom
 alarm_control_panel platform` (and the same for `binary_sensor`, `lock` and
 `button`). Nothing is wrong with the account or the panel: Home Assistant
 2026.11 turned `DeviceInfo` from a TypedDict into a dataclass, whose fields are
-keyword arguments. Versions before 1.31.8 built the device description as a
-mapping in `base_device.py` and passed it positionally, which the TypedDict
-accepted and the dataclass refuses. Every entity derived from `BaseDevice`
-raised at construction, so each of those platforms failed as a whole; the
-camera, event and switch platforms build their `DeviceInfo` by keyword and were
-unaffected, which is why the entry looked half alive.
+keyword arguments. Versions before 1.31.8 build the device description of every
+panel, sensor and lock entity as a mapping and pass it positionally, which the
+TypedDict accepted and the dataclass refuses. Every such entity raises at
+construction, so each of those platforms fails as a whole; the camera, event
+and switch platforms build their `DeviceInfo` by keyword and are unaffected,
+which is why the entry looks half alive.
 
 Fix: update to 1.31.8 or later and restart Home Assistant (integration code
 only loads on a full restart, not on a config-entry reload). The suites pin

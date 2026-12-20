@@ -73,7 +73,7 @@ from custom_components.telus_smarthome_alarmdotcom import number, switch  # noqa
 from custom_components.telus_smarthome_alarmdotcom.const import (  # noqa: E402
     DATA_CAMERA_COORDINATOR,
     DATA_CAMERA_SETTINGS_COORDINATOR,
-    DATA_CONTROLLER,
+    DATA_HUB,
     DOMAIN,
 )
 
@@ -479,7 +479,7 @@ async def run_platform_setup(module, settings_payloads):
     controller = types.SimpleNamespace(
         api=types.SimpleNamespace(devices=types.SimpleNamespace(cameras={})))
     hass.data[DOMAIN] = {entry.entry_id: {
-        DATA_CONTROLLER: controller,
+        DATA_HUB: controller,
         DATA_CAMERA_COORDINATOR: camera_coordinator,
     }}
     added = []

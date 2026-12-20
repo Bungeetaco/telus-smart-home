@@ -33,13 +33,11 @@ compatibility with Home Assistant. Two things narrow that gap deliberately:
   this file does not define fails with a loud ImportError/AttributeError rather
   than silently exercising a fiction.
 
-`pyalarmdotcomajax` gets the same treatment for the three attributes `const.py`
-reads off it. `controller.py` is stubbed WHOLESALE, because importing it applies
-the websocket monkeypatch and drags the real library in; `sensor.py` uses it as
-a type annotation only, and the patch itself is already guarded at import time
-and exercised by CI's `check_patch.py` job. Two suites load a real file over
-those stubs: the controller's session suite through `load_real_controller()`,
-the login's 2FA-probe suite through `load_real_auth_patch()`.
+The vendored Alarm.com code (`upstream/`) is NOT reachable from here: it needs
+the real Home Assistant and its own requirements. The integration modules these
+suites import only reach it lazily, at platform setup, which these suites do not
+run. What runs the vendored code is the pytest suite under `tests/ha/`, against
+a real Home Assistant.
 
 Usage, from a suite in this directory:
 
@@ -323,6 +321,7 @@ class Platform(enum.StrEnum):
     SELECT = "select"
     SENSOR = "sensor"
     SWITCH = "switch"
+    VALVE = "valve"
 
 
 class HomeAssistant:
@@ -936,232 +935,6 @@ def _unscripted_media(*_args: Any, **_kwargs: Any) -> Any:
     )
 
 
-# --------------------------------------------------------------------------
-# pyalarmdotcomajax stand-ins beyond what const.py needs
-# --------------------------------------------------------------------------
-
-class _LibDeviceBase:
-    """Instances double as fake library devices: attributes arrive as kwargs."""
-
-    def __init__(self, **attributes: Any) -> None:
-        for key, value in attributes.items():
-            setattr(self, key, value)
-
-
-class LibSensor(_LibDeviceBase):
-    """Stand-in for `pyalarmdotcomajax.devices.sensor.Sensor`.
-
-    Subtype carries the members const.py blacklists AND the ones
-    binary_sensor.py maps to device classes; DeviceState carries the states
-    is_on reads. Values are locally consistent, not upstream's numbers --
-    nothing in the integration reads the numeric values.
-    """
-
-    class Subtype(enum.Enum):
-        CONTACT_SENSOR = 1
-        CONTACT_SHOCK_SENSOR = 2
-        MOTION_SENSOR = 3
-        SMOKE_DETECTOR = 4
-        CO_DETECTOR = 5
-        PANIC_BUTTON = 6
-        FIXED_PANIC = 7
-        GLASS_BREAK_DETECTOR = 8
-        FREEZE_SENSOR = 9
-        MOBILE_PHONE = 10
-        PANEL_MOTION_SENSOR = 11
-        PANEL_GLASS_BREAK_DETECTOR = 12
-        PANEL_IMAGE_SENSOR = 13
-
-    class DeviceState(enum.Enum):
-        UNKNOWN = 0
-        CLOSED = 1
-        OPEN = 2
-        IDLE = 3
-        ACTIVE = 4
-
-
-class LibWaterSensor(_LibDeviceBase):
-    """Stand-in for `pyalarmdotcomajax.devices.water_sensor.WaterSensor`."""
-
-    class DeviceState(enum.Enum):
-        UNKNOWN = 0
-        DRY = 1
-        WET = 2
-
-
-class LibPartition(_LibDeviceBase):
-    """Stand-in for `pyalarmdotcomajax.devices.partition.Partition`."""
-
-    class DeviceState(enum.Enum):
-        UNKNOWN = 0
-        DISARMED = 1
-        ARMED_STAY = 2
-        ARMED_AWAY = 3
-        ARMED_NIGHT = 4
-
-
-class OtpType(enum.Enum):
-    """Stand-in for `pyalarmdotcomajax.const.OtpType`. The flow only round-trips
-    member NAMES through the UI; the values are local."""
-
-    disabled = 0
-    app = 1
-    sms = 2
-    email = 4
-
-
-class AlarmdotcomException(Exception):
-    """Stand-in root of pyalarmdotcomajax's exception tree."""
-
-
-class AuthenticationFailed(AlarmdotcomException):
-    pass
-
-
-class OtpRequired(AuthenticationFailed):
-    """Carries enabled_2fa_methods exactly as the flow reads it off upstream."""
-
-    def __init__(self, enabled_2fa_methods: Any = None) -> None:
-        super().__init__("OTP required")
-        self.enabled_2fa_methods = list(enabled_2fa_methods or [])
-
-
-class ConfigureTwoFactorAuthentication(AlarmdotcomException):
-    pass
-
-
-class UnexpectedResponse(AlarmdotcomException):
-    pass
-
-
-class UnkonwnDevice(AlarmdotcomException):
-    """Upstream's own misspelling, which base_device.py imports first."""
-
-
-class LibConfigurationOptionType(enum.Enum):
-    """Stand-in for `pyalarmdotcomajax.extensions.ConfigurationOptionType`."""
-
-    BINARY_CHIME = 1
-    ADJUSTABLE_CHIME = 2
-    MOTION_SENSITIVITY = 3
-    BRIGHTNESS = 4
-
-
-class LibConfigurationOption(_LibDeviceBase):
-    """Stand-in for `pyalarmdotcomajax.extensions.ConfigurationOption`; the
-    platforms isinstance-check it, so fakes must BE one."""
-
-
-class LibCameraSkybellControllerExtension:
-    """Stand-in for the Skybell extension's option enums."""
-
-    class ChimeOnOff(enum.Enum):
-        OFF = 0
-        ON = 1
-
-    class ChimeAdjustableVolume(enum.Enum):
-        OFF = 0
-        LOW = 1
-        MEDIUM = 2
-        HIGH = 3
-
-    class MotionSensitivity(enum.Enum):
-        LOW = 1
-        MEDIUM = 2
-        HIGH = 3
-
-
-# --------------------------------------------------------------------------
-# Installation
-# --------------------------------------------------------------------------
-
-def load_real_controller() -> types.ModuleType:
-    """Swap the wholesale controller stub for the real `controller.py`.
-
-    `install()` stubs `custom_components.telus_smarthome_alarmdotcom.controller` because
-    importing it pulls the real library in through the websocket patch. A suite
-    that pins the controller's OWN behaviour (its session lifetime, E108) needs
-    the real module, so this gives the library stub the three names
-    `controller.py` imports at module level and loads the real file in place
-    of the stub. The library class is a bare placeholder: a suite that reaches
-    it has left the controller's own code, which is the fiction these stubs
-    refuse to exercise silently -- replace it per test with `fakes.patch`.
-    Call after `install()`; the package `__init__` keeps the class it bound
-    from the stub, which only `sensor.py` names in an annotation.
-    """
-    lib = sys.modules["pyalarmdotcomajax"]
-    lib.AlarmController = type("AlarmController", (), {})
-    lib.WebSocketState = enum.Enum("WebSocketState", "STOPPED RUNNING DISCONNECTED")
-    exceptions = sys.modules["pyalarmdotcomajax.exceptions"]
-    exceptions.NotAuthorized = type("NotAuthorized", (AlarmdotcomException,), {})
-    name = "custom_components.telus_smarthome_alarmdotcom.controller"
-    sys.modules.pop(name, None)
-    return importlib.import_module(name)
-
-
-def load_real_auth_patch() -> types.ModuleType:
-    """Load the real `telus_auth_patch.py` against the library stub.
-
-    `install()` stubs the three import-time patch modules because each one
-    patches the real pyalarmdotcomajax, which is not installed here. A suite
-    that pins the replacement login's OWN decisions (what it does with the
-    2FA-requirements probe's answer) needs the real file, so this gives the
-    library stub the names the module reads at import -- the class attributes
-    its compatibility guard checks, the two `const` values it rewrites, the
-    Skybell extension's `ENDPOINT`, `NotAuthorized` -- and loads the file by
-    path under its own name, leaving the stub in place for every other suite.
-    Same model as `load_real_controller()`.
-
-    The stand-in `AlarmController._async_handle_server_errors` reproduces the
-    one upstream behaviour the suite leans on and nothing else: a body with
-    `errors` is logged at ERROR with a traceback on the library's logger and
-    raised as `NotAuthorized` (upstream's "423" case, the one this
-    white-label answers on every login), and a body without errors returns.
-    Every call is RECORDED in `AlarmController.server_error_calls`, which is
-    what lets a suite assert that a body never reached it. The login itself
-    is the patch's; the stub's `async_login` only proves it was replaced.
-    Call after `install()`.
-    """
-    lib = sys.modules["pyalarmdotcomajax"]
-    exceptions = sys.modules["pyalarmdotcomajax.exceptions"]
-    if not hasattr(exceptions, "NotAuthorized"):
-        exceptions.NotAuthorized = type("NotAuthorized", (AlarmdotcomException,), {})
-    const = sys.modules["pyalarmdotcomajax.const"]
-    const.URL_BASE = "https://www.alarm.com/"
-    const.IDENTITIES_URL_TEMPLATE = "{}web/api/identities{}"
-    library_log = logging.getLogger("pyalarmdotcomajax")
-
-    class AlarmController:
-        SESSION_REFRESH_DEFAULT_INTERVAL_MS = 780000
-        KEEP_ALIVE_DEFAULT_URL = "{}web/KeepAlive.aspx"
-        LOGIN_2FA_DETAIL_URL_TEMPLATE = (
-            "{}web/api/engines/twoFactorAuthentication/twoFactorAuthentications/{}")
-        server_error_calls: list[tuple[Any, str]] = []
-
-        async def async_login(self) -> None:
-            raise AssertionError("the patch must have replaced AlarmController.async_login")
-
-        async def _async_handle_server_errors(self, json_rsp: Any, request_name: str,
-                                              retry_on_failure: bool = False) -> None:
-            type(self).server_error_calls.append((json_rsp, request_name))
-            if not json_rsp.get("errors", []):
-                return
-            library_log.exception(
-                "Got a processing error when trying to request %s.", request_name)
-            raise exceptions.NotAuthorized
-
-    lib.AlarmController = AlarmController
-    extensions = sys.modules["pyalarmdotcomajax.extensions"]
-    extensions.CameraSkybellControllerExtension.ENDPOINT = (
-        "https://www.alarm.com/web/api/settings/skybell")
-    spec = importlib.util.spec_from_file_location(
-        "telus_auth_patch_real",
-        REPO_ROOT / "custom_components" / "telus_smarthome_alarmdotcom" / "telus_auth_patch.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # runs the module's compatibility guard
-    return mod
-
-
 def _module(name: str, **attrs: Any) -> types.ModuleType:
     mod = types.ModuleType(name)
     for key, value in attrs.items():
@@ -1202,10 +975,8 @@ def install() -> None:
     # The integration package is seeded by hand, with `__path__` pointing at the
     # real directory: submodules below it are then found and imported for real,
     # but `custom_components/telus_smarthome_alarmdotcom/__init__.py` never runs. That file
-    # applies all three pyalarmdotcomajax monkeypatches on import and needs the
-    # real library present to do it -- work that belongs to CI's check_patch.py
-    # job, and that would otherwise have to succeed before a single pure
-    # derivation could be tested.
+    # imports the camera and service modules, whose Home Assistant imports go
+    # beyond what is stubbed here; its own behaviour is covered by `tests/ha/`.
     _package("custom_components", REPO_ROOT / "custom_components")
     _package(
         "custom_components.telus_smarthome_alarmdotcom",
@@ -1311,43 +1082,3 @@ def install() -> None:
     # working only for as long as some unrelated package keeps pulling it in.
     _module("voluptuous", Schema=VolSchema, Required=VolRequired,
             Optional=VolOptional, Exclusive=VolExclusive, Invalid=VolInvalid)
-
-    # `const.py` reads three names off pyalarmdotcomajax; the flow, service and
-    # platform modules read the exceptions, OtpType, the device-model classes
-    # and the Skybell extension enums. Anything else the integration grows will
-    # fail loudly here rather than quietly resolve.
-    _module("pyalarmdotcomajax", OtpRequired=OtpRequired)
-    _module("pyalarmdotcomajax.const", ATTR_STATE_TEXT="state_text",
-            ATTR_MAC_ADDRESS="mac_address", OtpType=OtpType)
-    _module("pyalarmdotcomajax.exceptions",
-            AlarmdotcomException=AlarmdotcomException,
-            AuthenticationFailed=AuthenticationFailed,
-            OtpRequired=OtpRequired,
-            ConfigureTwoFactorAuthentication=ConfigureTwoFactorAuthentication,
-            UnexpectedResponse=UnexpectedResponse,
-            UnkonwnDevice=UnkonwnDevice)
-    _module("pyalarmdotcomajax.devices")
-    _module("pyalarmdotcomajax.devices.sensor", Sensor=LibSensor)
-    _module("pyalarmdotcomajax.devices.water_sensor", WaterSensor=LibWaterSensor)
-    _module("pyalarmdotcomajax.devices.partition", Partition=LibPartition)
-    _module("pyalarmdotcomajax.devices.registry", AllDevices_t=Any)
-    _module("pyalarmdotcomajax.extensions",
-            ConfigurationOption=LibConfigurationOption,
-            ConfigurationOptionType=LibConfigurationOptionType,
-            CameraSkybellControllerExtension=LibCameraSkybellControllerExtension)
-
-    # controller.py applies the websocket monkeypatch at import and needs the
-    # real library to do it. sensor.py only names the class in an annotation.
-    _module("custom_components.telus_smarthome_alarmdotcom.controller",
-            AlarmIntegrationController=type("AlarmIntegrationController", (), {}))
-
-    # The three import-time monkeypatch modules are stubbed for the same reason
-    # controller.py is: importing any of them patches the real pyalarmdotcomajax,
-    # which is not installed here. CI's check_patch.py job imports the real ones
-    # against the real library and fails loudly if a patch no longer applies.
-    for patch_module in (
-        "custom_components.telus_smarthome_alarmdotcom.telus_auth_patch",
-        "custom_components.telus_smarthome_alarmdotcom.telus_ws_heartbeat_patch",
-        "custom_components.telus_smarthome_alarmdotcom.telus_ws_push_patch",
-    ):
-        _module(patch_module)
