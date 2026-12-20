@@ -844,6 +844,12 @@ and evidence. Grouped by whether anything can actually be done about them.
 - **E86** (open, minor, upstream) - aiortc's rate estimator accumulates
   RateBucket objects, ~3 MB per 330 s; invisible under jemalloc, worth an
   upstream check.
+- **E112** (open, reference) - what the parent integration has that this fork
+  does not: nothing that applies as a patch and nothing that breaks the pinned
+  library; four hand-portable ideas, the websocket pre-rotation first.
+- **E113** (open, dated) - Home Assistant rules the integration is behind on.
+  Earliest deadline is 2027.11 (climate temperature attributes, the entity-id
+  hook); `hassfest` reports the integration valid.
 
 - **E84** (open, minor) - four limits of the E83 memory instrumentation, and
   the one live reading it cannot take.
@@ -867,8 +873,11 @@ and evidence. Grouped by whether anything can actually be done about them.
 
 **Watch-only, no action by design**
 
-- **E57**: `pyalarmdotcomajax` maintenance is paused upstream. Pinning is why
-  nothing needs doing; the entry lists the triggers that would reopen it.
+- **E57**: `pyalarmdotcomajax` on PyPI is final at 0.5.13; the parent
+  integration vendors its own copy now. Pinning is why nothing needs doing; the
+  entry lists the triggers that would reopen it.
+- **E114**: the bridge stays on Python 3.14 while Home Assistant does, although
+  every bridge dependency has a 3.15 wheel.
 - **E107**: the doorbell's 30-60 s `no frames` blips (the E103 signature,
   ~79 in 48 h to 2026-10-05, none of them the E104 block, which takes BOTH
   cameras down together). Its LAN ping sits at 160+ ms, so the fix is at the
@@ -1373,8 +1382,9 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   `_parse_challenge`, `_h`) and inherits upstream fixes. Verify the doorbell still
   accepts the middleware's header ordering/format before committing to it.
 - **E22 (DONE) Bumped PyAV to 17.1.0 for the per-frame memory-leak fix.**
-  Note aiortc pins `av<18.0.0`, so 17.1.0 is the ceiling -- an automated 18.x bump
-  would conflict. Verify RSS over time. Original rationale: aiortc 1.15.0
+  The pin now follows aiortc's upper bound: aiortc 1.17.2 requires `av<20.0.0`,
+  the bridge pins 19.1.0, and `renovate.json` caps av at `<20` so an automated
+  bump past aiortc's bound is never proposed. Verify RSS over time. Original rationale: aiortc 1.15.0
   relaxed its PyAV pin to allow 17.x specifically because it *"fixes a per-frame
   memory leak"*. This bridge is the worst case for that leak: every frame of every
   camera crosses into Python (`janus_client` `track.recv` -> `ffmpeg_sink`
@@ -1389,7 +1399,7 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   `janus_client.py` and `talk_webrtc.py` import it from `aiortc.sdp`, an internal
   module with no stability guarantee, and it sits in the live video path.
 
-  Re-verified against the DEPLOYED bridge on : aiortc 1.15.0,
+  Re-verified in the bridge image: aiortc 1.17.2,
   `aiortc.sdp.candidate_from_sdp` present with signature `(sdp: str) ->
   RTCIceCandidate`, and still absent from `aiortc.__all__` -- so it remains a
   private API and the decision to keep it stands. Every aiortc bump must re-run
@@ -1398,12 +1408,15 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   Options: keep it and rely on the CI/dep-review gate, or vendor a small local SDP
   candidate parser so the video path stops depending on library internals.
 
-- **E57 (open, watch-only) `pyalarmdotcomajax` maintenance is paused.** The
-  upstream maintainer has moved and no longer has an Alarm.com system to test
-  against, on an indefinite timeline. The repository is not archived, and its
-  last functional commit predates the notice by over a year, so the library has
-  been dormant for as long as this project has been active, and the notice
-  formalises the status quo.
+- **E57 (open, watch-only) `pyalarmdotcomajax` on PyPI is final at 0.5.13.** The
+  library's maintainer has moved and no longer has an Alarm.com system to test
+  against; the last stable release is 0.5.13 and the 0.6.0 betas stopped at
+  beta 9. The parent integration (`pyalarmdotcom/alarmdotcom`) no longer uses
+  the PyPI package at all: it carries its own copy inside the integration
+  (`_pyalarmdotcomajax/`) and develops it there, so no further PyPI release is
+  to be expected and Renovate will never propose one. The parent's sign-in
+  still sends 0.5.13's exact identity request, which is the evidence that the
+  service has not moved away from what the pinned library speaks (E112).
 
   No action is required, and pinning is why: `manifest.json` pins an exact
   version, Renovate never auto-merges it, and CI imports all three monkeypatches
@@ -1414,6 +1427,107 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   answer** when one fires: three internals are already monkeypatched precisely
   because they cannot be changed in place, and vendoring would turn those into
   ordinary edits and delete the guard machinery with them.
+
+- **E112 (open, reference) What the parent integration has that this fork does
+  not.** Surveyed at the parent's release v2026.12.16. This fork's shared files
+  correspond to the parent's v3.0.13 layout (`base_device.py`, `controller.py`,
+  PyPI library); everything the parent has done since is a different codebase
+  (a v4 rewrite, then a vendored library), so **no parent commit applies as a
+  patch** and nothing here is a merge candidate. What follows is a list of
+  ideas, each checked against this fork's code.
+
+  *Nothing found that breaks a 0.5.13-era client.* No parent release note or
+  fix describes a server-side change to login, endpoints or response shapes
+  that the pinned library would trip on.
+
+  Worth porting by hand, none of it an outage today:
+  - **Rotating the push websocket before the server closes it.** The parent
+    measures the close (code 1008) at 5m08s-5m54s after the token is issued
+    and replaces the socket at 4m30s with a freshly fetched token, with a 10 s
+    handshake timeout and a 15 s token-fetch timeout. This fork reconnects
+    after the drop instead (`controller.py`), and its reconnect can take
+    several attempts. This is not the settled dead end in AGENTS.md (that one
+    is about mirroring a browser's URL parameters, which the server rejects);
+    it is a different mechanism and is **untested on a TELUS account**. It
+    costs one extra token fetch per ~4.5 minutes against a rate-limited edge,
+    which is the thing to measure before adopting it.
+  - **Reading the SSO authorize URL from the portal's redirect.** The parent
+    has native TELUS sign-in using the same three gateway calls as
+    `telus_auth_patch.py`, but takes `client_id` and the auth provider from the
+    redirect rather than from constants. This fork hard-codes both, so a
+    rotation on TELUS's side would break login here and not there.
+  - **Locks do not inherit the panel's arm code.** The parent's lock reports no
+    code format. This fork's `lock.py` derives one from the arm-code option and
+    silently ignores a lock or unlock that does not carry it. Only matters on
+    an account with both an arm code configured and a lock.
+  - **Glass-break sensors** map to the vibration device class here; Home
+    Assistant has a dedicated glass-break class and the parent uses it.
+    Changing it alters an existing entity's device class.
+
+  Not determined: whether the anti-forgery (`afg`) key rotates mid-session on
+  TELUS (the parent re-reads it; this fork reads it once at login), and whether
+  the parent's retry-without-force-bypass after a 422 on arming applies to this
+  panel.
+
+  The parent's camera support is browser-side only: it hands short-lived
+  WebRTC or Janus credentials to a frontend card, its camera entity has no
+  stream source, and nothing reaches RTSP. It does not overlap
+  `camera-bridge/`. Its websocket-driven doorbell and video-analytics events
+  (person, vehicle, animal, package) are a possible second source beside this
+  fork's activity-feed events.
+
+- **E113 (open, dated) Home Assistant rules this integration is behind on.**
+  Audited against Home Assistant 2026.12.2's source and `hassfest`, which
+  reports the integration valid. Open, in order of deadline:
+  - **Climate temperature attributes, removed in 2027.11.** `climate.py` sets
+    `_attr_temperature_unit`, `_attr_current_temperature` and the three
+    `_attr_target_temperature*` names; Home Assistant now wants the
+    `_attr_native_*` forms and shims the old ones until 2027.11. The native
+    names exist only from 2026.11, so the rename raises the minimum supported
+    Home Assistant with it. **Unverified live and unpinned by any suite**: the
+    account this is developed against has no thermostat. The
+    `__dict__`-deletion of `_attr_max_temp`/`_attr_min_temp` (AGENTS.md) stays
+    correct under the new scheme.
+  - **`async_entity_id_changed`, required by 2027.11.** `base_device.py`
+    implements `async_added_to_hass` only; Home Assistant's remove-and-re-add
+    compatibility for an entity whose id is renamed ends then.
+  - **Platform constant re-exports, announced for removal in 2028.2.**
+    `light.py` imports `ATTR_BRIGHTNESS` and `climate.py` imports
+    `ATTR_HVAC_MODE`, `ATTR_TARGET_TEMP_HIGH` and `ATTR_TARGET_TEMP_LOW` from
+    the platform package. Not yet marked deprecated in 2026.12.2's source, so
+    nothing warns.
+  - **The reauth helper beside an update listener.** `config_flow.py` finishes
+    a reauth or reconfigure with `async_update_reload_and_abort`, and
+    `controller.py` registers an update listener that also reloads, so a
+    credential CHANGE reloads the entry twice and Home Assistant logs that the
+    listener should be used instead. **The suggested replacement,
+    `async_update_and_abort`, is wrong for this integration as a plain swap**:
+    it reloads nothing when the entry is unchanged, and a reauth with the same
+    credentials (the session died, the password did not) changes nothing, so
+    the entry would stay failed after a successful reauth. A correct change
+    reloads exactly once in both cases and needs a real reauth to verify.
+  - **Not conforming, not breaking:** entry data lives in `hass.data` rather
+    than `entry.runtime_data`; services are registered in `async_setup_entry`
+    rather than `async_setup`; no platform sets `PARALLEL_UPDATES`; there is no
+    `icons.json`; one sensor name and every raised error are untranslated; only
+    `speak` has translated service text; `async_setup_entry` and friends return
+    booleans; several type names are the older aliases (`FlowResult`,
+    `AddEntitiesCallback`); the manifest has no `categories` or `connectivity`.
+  - **CI runs neither `hassfest` nor the HACS validation action.** `hassfest`
+    was run by hand against this tree (the container image
+    `ghcr.io/home-assistant/hassfest`); a job would have caught the undeclared
+    `http` dependency and the untranslated `speak` service on its own.
+  - Unverified: whether the repository's hosting-side metadata meets the
+    current catalogue requirements for custom integrations.
+
+- **E114 (DECIDED: hold) The bridge stays on Python 3.14.** Every pinned bridge
+  dependency resolves to a wheel on Python 3.15 (25 wheels, `--only-binary
+  :all:`, on 3.15.3), so the move is possible. It is not made because Home
+  Assistant 2026.12 runs 3.14, the CI interpreter and the runtime image are
+  required to move together, and the integration's suites should run on the
+  interpreter Home Assistant runs. Reopen when Home Assistant moves to 3.15.
+  The Opus patch's guard reads `code.co_exceptiontable`; re-check that it still
+  describes an unhandled body on the new interpreter when this is done.
 
 ## Minor
 - **E16 (DONE) Cache `GetDoorbellCameraList`** -- a result is reused
@@ -2290,9 +2404,13 @@ when it ships.
 
   Fixed by `bridge/aiortc_opus_patch.py`, a fourth monkeypatch following the
   integration's `*_patch.py` convention with an import-time compatibility guard,
-  including a check that upstream has not grown its own handler, which would
-  mean the patch should be deleted. **Not fixed upstream:** 1.15.0 is the latest
-  release and `main` is byte-identical.
+  including a check that `OpusDecoder.decode` has not grown its own handler.
+  **Partly fixed upstream:** aiortc 1.17.2 (the pin) catches `av.FFmpegError` in
+  `decoder_worker`, so the thread survives without the patch; `OpusDecoder.decode`
+  is unchanged. The patch is kept: upstream's drop is uncounted and logs a WARNING
+  per packet, and nothing upstream selects the codec (E80). The suite pins that
+  the worker's `decode_error` event stays unset while the patch is applied
+  (proven to fail by making the patch's drop handler re-raise).
 
   **What the status endpoint was doing is worth remembering.** `audio_format`
   was rendered from what ffmpeg had been *launched* with, which falls back to

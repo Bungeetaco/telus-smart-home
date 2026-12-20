@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 import aiohttp
-import async_timeout
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_UNIT_OF_MEASUREMENT, CONF_USERNAME
@@ -192,7 +191,7 @@ class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
             await self._async_close_controller()
             self._controller = AlarmIntegrationController(self.hass, self.config)
 
-            async with async_timeout.timeout(60):
+            async with asyncio.timeout(60):
                 try:
                     await self._controller.initialize_lite(
                         username=self.config[CONF_USERNAME],
@@ -461,7 +460,7 @@ class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
         # controller.initialize_lite, which does and correctly creates its own.
         session = async_get_clientsession(self.hass)
         try:
-            async with async_timeout.timeout(5):
+            async with asyncio.timeout(5):
                 async with session.post(
                     CAMERA_BRIDGE_CONTROL_URL,
                     json={"username": self.config[CONF_USERNAME], "password": self.config[CONF_PASSWORD]},
@@ -528,7 +527,7 @@ class ADCFlowHandler(config_entries.ConfigFlow, domain=DOMAIN):  # type: ignore
             await self._async_close_controller()
             self._controller = AlarmIntegrationController(self.hass, self.config)
 
-            async with async_timeout.timeout(60):
+            async with asyncio.timeout(60):
                 try:
                     await self._controller.initialize_lite(username=username, password=password, twofactorcookie=None)
 
@@ -712,7 +711,7 @@ class ADCOptionsFlowHandler(config_entries.OptionsFlow):  # type: ignore
             if secret:
                 session = async_get_clientsession(self.hass)
                 try:
-                    async with async_timeout.timeout(5):
+                    async with asyncio.timeout(5):
                         async with session.post(
                             f"{CAMERA_BRIDGE_CONTROL_BASE}/control/call/settings",
                             json=payload,

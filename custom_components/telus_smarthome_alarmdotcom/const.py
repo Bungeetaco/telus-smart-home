@@ -39,12 +39,6 @@ LIBRARY_DEVICE_MANUFACTURERS = frozenset({ALARM_COM_MANUFACTURER, SKYBELL_MANUFA
 
 DEBUG_REQ_EVENT = "telus_smarthome_alarmdotcom_debug_request"
 
-MIGRATE_MSG_ALERT = (
-    "The Alarm.com integration is now configured exclusively via Home Assistant's"
-    " integrations page. Please delete the Alarm.com entry from configuration.yaml."
-    " Your existing settings have already been migrated."
-)
-
 KEEP_ALIVE_INTERVAL_SECONDS = 60
 # The REST poll is only the fallback behind the push websocket, but the server
 # closes that websocket ~6 minutes after every connect (token lifetime -- a

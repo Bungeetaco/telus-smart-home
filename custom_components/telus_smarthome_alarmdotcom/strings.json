@@ -273,6 +273,8 @@
   },
   "services": {
     "speak": {
+      "name": "Speak through camera",
+      "description": "Play a spoken phrase (or an arbitrary audio clip) through a TELUS camera's speaker via two-way audio (talkdown). Only doorbell-class cameras with an upstream-audio path support this. Talkdown is enabled on the bridge by default (TALKDOWN_ENABLED). If no target is given, the doorbell is used.",
       "fields": {
         "conditioning": {
           "name": "Audio conditioning",

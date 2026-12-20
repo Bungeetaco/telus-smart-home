@@ -432,7 +432,7 @@ class _CertPin(aiohttp.Fingerprint):
 
     aiohttp's Fingerprint does exactly the right two things when handed to a
     connector as ``ssl=``: it selects the UNVERIFIED SSL context (verified
-    against the pinned aiohttp 3.14.3 -- `connector._get_ssl_context` returns
+    against the pinned aiohttp 3.14.5 -- `connector._get_ssl_context` returns
     `_SSL_CONTEXT_UNVERIFIED` for any `ssl` value that is neither True nor an
     SSLContext), so a self-signed certificate still completes the handshake, and
     it then checks the peer certificate's SHA-256. Without a CA in the picture
@@ -772,7 +772,7 @@ async def stream_talkdown(put_url: str, password: str, audio_source: str, *,
         signs every subsequent request from the cached challenge with an
         incrementing nc, which is exactly what this chunk loop needs.
 
-        E7 notes, from reading the installed aiohttp 3.14.3 source rather than
+        E7 notes, from reading the installed aiohttp source rather than
         assuming:
           * A `stale=true` challenge is already handled. The middleware does not
             inspect `stale` at all: ANY 401 carrying a Digest challenge replaces

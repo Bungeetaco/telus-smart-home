@@ -505,14 +505,19 @@ def arming_device_device_info(
     device properly. Two copies would be two chances for one of them to register
     a nameless device.
     """
-    info = DeviceInfo(
-        identifiers={(DOMAIN, device_id)},
-        name=(coordinator.data or {}).get(device_id, {}).get("description") or device_id,
-        model="Bluetooth arming device",
-    )
+    # Collected first and passed to DeviceInfo ONCE, as keywords. DeviceInfo is
+    # a dataclass upstream; writing `info["via_device_id"] = ...` onto a built
+    # one goes through a mapping-compatibility layer Home Assistant logs against
+    # on every start and removes in 2027.12. Keyword construction is also what
+    # the older TypedDict form accepted, so this holds across the supported range.
+    fields: dict[str, Any] = {
+        "identifiers": {(DOMAIN, device_id)},
+        "name": (coordinator.data or {}).get(device_id, {}).get("description") or device_id,
+        "model": "Bluetooth arming device",
+    }
     service_identifier = (DOMAIN, f"{config_entry.entry_id}_integration")
     try:
-        info["via_device_id"] = dr.async_get_device_id_by_identifier(
+        fields["via_device_id"] = dr.async_get_device_id_by_identifier(
             coordinator.hass, service_identifier, config_entry_id=config_entry.entry_id
         )
     except ValueError:
@@ -522,7 +527,7 @@ def arming_device_device_info(
             device_id,
             service_identifier,
         )
-    return info
+    return DeviceInfo(**fields)
 
 
 async def _async_bridge_write(

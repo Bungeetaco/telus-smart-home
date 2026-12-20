@@ -50,11 +50,11 @@
       ]
     },
     {
-      "description": "aiortc pins av<18.0.0. Renovate reads camera-bridge/requirements.txt without resolving that transitive constraint, so it proposed av 18 and CI rejected it with ResolutionImpossible. Cap av here until aiortc relaxes its pin, then raise this bound in the same change.",
+      "description": "aiortc pins av<20.0.0. Renovate reads camera-bridge/requirements.txt without resolving that transitive constraint, so it proposes the next av major and CI rejects it with ResolutionImpossible (this happened with av 18 under aiortc 1.15). Keep this cap equal to aiortc's own upper bound and raise it in the same change that bumps aiortc past it.",
       "matchPackageNames": [
         "av"
       ],
-      "allowedVersions": "<18"
+      "allowedVersions": "<20"
     },
     {
       "description": "CI's Python and the runtime image must move TOGETHER: the workflow's setup-python mirrors camera-bridge/Dockerfile's FROM python:<ver>-slim, and testing on an interpreter the container does not run is worse than not testing. Renovate already reports both under the dep name 'python'; this pins them into one PR and requires review, because a runtime interpreter bump for a 24/7 service is not an auto-merge.",

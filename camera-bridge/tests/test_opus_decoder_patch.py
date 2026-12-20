@@ -7,9 +7,13 @@ stream is fine.** It has now happened twice, in two different shapes, and both
 are pinned here.
 
 SHAPE ONE -- a dead decoder thread. aiortc's `OpusDecoder.decode` has no error
-handling (its H.264 twin does), and neither does `rtcrtpreceiver.decoder_worker`,
-which is a THREAD TARGET. So one undecodable packet does not cost a packet -- it
-kills the session's `audio-decoder` thread permanently. Nothing above notices:
+handling (its H.264 twin does). Under aiortc 1.15.0 neither did
+`rtcrtpreceiver.decoder_worker`, which is a THREAD TARGET, so one undecodable
+packet did not cost a packet -- it killed the session's `audio-decoder` thread
+permanently. The pinned aiortc's worker now catches `av.FFmpegError` itself, but
+drops the packet uncounted with a WARNING per packet, so the patch must remain
+the layer that absorbs it; the thread test below pins both. Nothing above
+noticed the dead thread:
 the receiver gates on the Thread OBJECT, which stays truthy after the thread
 dies, so RTP keeps being queued to nobody; the frame-silence watchdog is
 video-only; and the sink fills the gap with silence, so the RTSP path keeps
@@ -412,13 +416,14 @@ def test_the_decision_and_the_drops_are_logged_once_per_session():
 async def test_the_audio_decoder_thread_survives_a_bad_packet():
     """The production failure, end to end, in aiortc's own thread.
 
-    This runs the REAL `rtcrtpreceiver.decoder_worker` -- the function whose
-    unhandled exception is what actually died -- on a real thread, feeds it the
-    bad packet followed by real ones, and requires that frames come out and the
-    thread is still alive. Before the patch the thread raises out of its
-    `while True` on the first packet and nothing ever arrives again; it is
-    started exactly once per receiver, so there is no recovery for the life of
-    the session.
+    This runs the REAL `rtcrtpreceiver.decoder_worker` on a real thread, feeds
+    it the bad packet followed by real ones, and requires that frames come out,
+    the thread is still alive, and the worker's own error event was never set.
+    The thread is started exactly once per receiver, so a worker that dies has
+    no recovery for the life of the session; the worker catches
+    `av.FFmpegError` itself, and this test pins that the patch remains the
+    layer that drops and COUNTS the packet rather than leaving it to that
+    uncounted handler.
 
     It also proves the whole path works through aiortc rather than only through
     a decoder built by hand here: the packets are fed as `(codec, frame)` tasks
@@ -427,8 +432,16 @@ async def test_the_audio_decoder_thread_survives_a_bad_packet():
     loop = asyncio.get_running_loop()
     input_q: queue.Queue = queue.Queue()
     output_q: asyncio.Queue = asyncio.Queue()
+    # aiortc's worker carries its own `except av.FFmpegError`, which sets this
+    # event (the receiver turns it into a PLI for video and ignores it for
+    # audio) and drops the packet WITHOUT counting it anywhere. The patch has to
+    # stay the layer that absorbs a bad packet: if an error ever escaped it and
+    # landed in the worker's handler instead, the thread would still survive and
+    # frames would still flow, but `audio_decoder.discarded` would stop counting
+    # and a wholesale decode failure would be invisible again.
+    decode_error = threading.Event()
     thread = threading.Thread(
-        target=decoder_worker, args=(loop, input_q, output_q),
+        target=decoder_worker, args=(loop, input_q, output_q, decode_error),
         name="audio-decoder-under-test", daemon=True)
     thread.start()
     try:
@@ -466,6 +479,10 @@ async def test_the_audio_decoder_thread_survives_a_bad_packet():
             "a committed session changed codec mid-stream")
         assert thread.is_alive(), (
             "the audio-decoder thread died on the mu-law that followed")
+        assert not decode_error.is_set(), (
+            "a decode error escaped the patch and was swallowed by aiortc's own "
+            "worker handler, which drops the packet without counting it -- "
+            "/control/status's audio_decoder.discarded no longer tells the truth")
     finally:
         input_q.put(None)
         thread.join(timeout=5.0)
@@ -540,7 +557,7 @@ def test_the_guard_fires_when_the_upstream_shape_changes():
        that mapping is only true while the rates are 48000 and 8000; a status
        field that silently starts naming the wrong codec is worse than no field.
 
-    The sixth case is the control: an aiortc shaped exactly like 1.15.0 must
+    The sixth case is the control: an aiortc shaped exactly like the pin must
     still be patched, and the replacement must actually swallow an FFmpegError.
     A guard that raised unconditionally would pass 1-5 and prove nothing."""
     def _expect(fake, fragment, why, g711=None):

@@ -74,7 +74,7 @@ They communicate over a loopback control endpoint (`http://127.0.0.1:8199`) and 
   re-deriving a settled question.
 - **Tests are part of the change too, on the same terms as the docs.** There are
   two regression suites, both run in full by CI: `camera-bridge/tests/`
-  (fourteen files) for the bridge, and `tests/` at the repo root for the
+  (nineteen files) for the bridge, and `tests/` at the repo root for the
   integration. Both cover behaviour that fails *silently* in production: a
   camera that freezes instead of erroring, a setting that reads back a value it
   never wrote, an audio stream that drifts, a doorbell event that quietly stops
@@ -147,15 +147,19 @@ Each of these looks like something to clean up and is not. See
   mu-law at 8 kHz**, so the patch sniffs the first packets of each session with both
   decoders, commits to one, and holds the sniffed frames until it decides (a frame in
   the losing codec's shape rebuilds the publisher and kicks every RTSP reader). And
-  upstream's Opus decode has no error handling (its H.264 twin does) while
-  `decoder_worker` (a thread target) has none either, so one undecodable packet
-  permanently kills a session's `audio-decoder` thread and the published audio becomes
-  pure silence with every health signal still green. Same model as the three above:
+  it drops and COUNTS a packet the committed decoder rejects. Upstream's Opus decode
+  has no error handling (its H.264 twin does); the pinned aiortc's `decoder_worker`
+  (a thread target) does catch `av.FFmpegError`, so a bad packet no longer kills the
+  session's `audio-decoder` thread, but it drops the packet uncounted behind a
+  per-packet WARNING, and an uncounted wholesale decode failure is how the published
+  audio was pure silence with every health signal still green. Same model as the three above:
   import-time patch, import-time guard, exercised by the every-bridge-module-imports CI
   job and `tests/test_opus_decoder_patch.py`. Backlog E59 and E80 carry the evidence.
-  Do not "simplify" the sniff into a per-packet fallback, and do not delete the module
-  when upstream fixes the missing handler (the guard fires on that) without keeping the
-  codec selection.
+  Do not "simplify" the sniff into a per-packet fallback, do not remove the patch's own
+  drop handler because the worker has one (the suite pins that the worker's
+  `decode_error` event stays unset), and do not delete the module if upstream also
+  adds a handler to `OpusDecoder.decode` (the guard fires on that) without keeping the
+  codec selection and the counters.
 
 ## Settled dead ends -- do not reopen
 

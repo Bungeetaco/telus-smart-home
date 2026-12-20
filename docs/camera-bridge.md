@@ -1356,12 +1356,18 @@ count).
 **2. Surviving a packet nothing can decode.** Upstream, aiortc's two decoders
 are not written the same way. `H264Decoder.decode` wraps its decode in
 `try/except av.FFmpegError`, logs and returns no frames, so a bad packet costs
-one packet. `OpusDecoder.decode` has **no handler**, and neither does
-`rtcrtpreceiver.decoder_worker`, which is a *thread target*. So one undecodable
-packet kills that session's `audio-decoder` thread outright, and the thread is
-started exactly once per receiver with no restart path.
+one packet. `OpusDecoder.decode` has **no handler**. The pinned aiortc's
+`rtcrtpreceiver.decoder_worker`, which is a *thread target*, catches
+`av.FFmpegError` itself: it logs a WARNING per packet, sets a `decode_error`
+event (a PLI request for video, ignored for audio) and carries on, so a bad
+packet does not kill the thread. That drop is uncounted, though, and on an
+account whose Opus payload type carries µ-law it would be ~50 WARNINGs a second,
+so the patch remains the layer that absorbs the error, and the suite pins that
+the worker's event is never set.
 
-Nothing above notices. The receiver gates further RTP on the Thread *object*,
+Without either handler (aiortc 1.15.0, before this module), one undecodable
+packet killed that session's `audio-decoder` thread outright, and the thread is
+started exactly once per receiver with no restart path. Nothing above noticed. The receiver gates further RTP on the Thread *object*,
 which stays truthy after the thread dies, so packets keep being queued to nobody
 (~8,000 per session); the frame-silence watchdog is video-only; and a sink that
 already has an audio input keeps it alive with silence, so the RTSP path carries
@@ -1398,14 +1404,13 @@ directly, because aiortc creates it inside `decoder_worker`, a thread no
 
 The patch carries an import-time compatibility guard, on the same terms as the
 integration's three `telus_*_patch.py` modules: it refuses to apply if
-`OpusDecoder` or its `decode` moved, if it is being applied twice, if upstream
-has grown its own exception handling (which would most likely mean upstream
-fixed the dead-thread half), if `g711.PcmuDecoder` moved, or if either decoder's
+`OpusDecoder` or its `decode` moved, if it is being applied twice, if
+`OpusDecoder.decode` has grown its own exception handling, if `g711.PcmuDecoder` moved, or if either decoder's
 declared sample rate moved (which would break the shape-to-codec mapping the
 status field depends on). A silent degradation to Opus-only is the
 6-percent-real-audio outage all over again, so the µ-law half is as loud as the
-Opus half. Neither aiortc 1.15.0 (the pin) nor upstream `main` fixes the missing
-handler today; both `OpusDecoder.decode` and `decoder_worker` are unchanged.
+Opus half. The guard inspects `OpusDecoder.decode` only; `decoder_worker` is
+covered by the thread test, which runs the real worker.
 
 #### What is established about asking for the track
 

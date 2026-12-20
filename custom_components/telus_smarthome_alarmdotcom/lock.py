@@ -6,46 +6,20 @@ import logging
 import re
 from typing import Any
 
-from homeassistant import config_entries, core
-from homeassistant.components import persistent_notification
+from homeassistant import core
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback, DiscoveryInfoType
-from homeassistant.helpers.typing import ConfigType
 from pyalarmdotcomajax.devices.lock import Lock as libLock
 from pyalarmdotcomajax.exceptions import NotAuthorized
 
 from .base_device import HardwareBaseDevice
-from .const import CONF_ARM_CODE, DATA_CONTROLLER, DOMAIN, MIGRATE_MSG_ALERT
+from .const import CONF_ARM_CODE, DATA_CONTROLLER, DOMAIN
 from .controller import AlarmIntegrationController
 
 LOGGER = logging.getLogger(__name__)
-
-
-async def async_setup_platform(
-    hass: HomeAssistant,
-    config: ConfigType,
-    async_add_entities: AddEntitiesCallback,
-    discovery_info: DiscoveryInfoType | None = None,
-) -> None:
-    """Set up the legacy platform."""
-
-    LOGGER.debug("Alarmdotcom: Detected legacy lock config entry. Converting to Home Assistant config flow.")
-
-    hass.async_create_task(
-        hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_IMPORT}, data=config)
-    )
-
-    LOGGER.warning(MIGRATE_MSG_ALERT)
-
-    persistent_notification.async_create(
-        hass,
-        MIGRATE_MSG_ALERT,
-        title="Alarm.com Updated",
-        notification_id="telus_smarthome_alarmdotcom_migration",
-    )
 
 
 async def async_setup_entry(

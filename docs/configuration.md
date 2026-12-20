@@ -365,7 +365,7 @@ Assistant UI. There are no YAML settings.
 | `config_flow` | `true` | Configured through the UI, not YAML. |
 | `integration_type` | `hub` | Presented as a hub integration. |
 | `iot_class` | `cloud_polling` | Talks to a cloud service by polling (plus a websocket, see the options below). |
-| `dependencies` | `[]` | No other HA integrations required. |
+| `dependencies` | `["http"]` | Home Assistant's HTTP server, which the signed clip-link view registers on. Always present; declaring it fixes the load order. |
 | `requirements` | `pyalarmdotcomajax==0.5.13` | Python packages installed on setup. |
 | `version` | the current release | Integration version: the single source of truth, kept in lockstep with the git tag (see [development.md](development.md)). |
 

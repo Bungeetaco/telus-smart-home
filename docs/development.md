@@ -274,6 +274,25 @@ moved internal -- update `_telus_async_login` / the patched attributes in
 `telus_auth_patch.py` to match the new version, then bump. If CI is green, the
 patch still applies, but still skim the upstream changelog before merging.
 
+**Checking the integration against Home Assistant's own rules.** `hassfest`, the
+validator Home Assistant runs on its core integrations, also accepts a custom
+integration and is the authority on the manifest, the declared dependencies and
+the translation files. CI does not run it (backlog E113), so run it by hand
+after touching `manifest.json`, `services.yaml`, `strings.json` or
+`translations/`, or after adding an import of another Home Assistant component:
+
+```bash
+docker run --rm \
+  -v "$PWD/custom_components/telus_smarthome_alarmdotcom:/github/workspace/custom_components/telus_smarthome_alarmdotcom:ro" \
+  ghcr.io/home-assistant/hassfest:latest
+```
+
+It ends with `Invalid integrations: 0` when the tree is valid. A service needs
+`name` and `description` in BOTH `strings.json` and `translations/en.json`, and
+every Home Assistant component the code imports or reaches through `hass`
+(`hass.http`, for the clip-link view) must be in the manifest's `dependencies`
+or `after_dependencies`; those are the two things it has caught here.
+
 
 ## Dependency hardening
 
@@ -298,17 +317,22 @@ this project's integration deliberately monkeypatches a library, so the risk is 
   `OpusDecoder` and `g711.PcmuDecoder`), commits to one for the session's life, and holds
   the sniffed frames until the decision so no frame escapes in the losing codec's shape.
   Second, aiortc's `OpusDecoder.decode` has no error handling where its
-  `H264Decoder.decode` does, and `rtcrtpreceiver.decoder_worker` -- a thread target --
-  has none either, so one undecodable packet permanently kills a session's
-  `audio-decoder` thread and the published audio track becomes pure silence with every
-  health signal still green. The repo does not vendor aiortc, so this follows the
+  `H264Decoder.decode` does, so the patch drops and counts a packet the committed
+  decoder rejects. The pinned aiortc's `rtcrtpreceiver.decoder_worker` -- a thread
+  target -- catches `av.FFmpegError` as well, which keeps a session's `audio-decoder`
+  thread alive on its own, but it drops the packet uncounted and logs a WARNING per
+  packet; the patch stays the layer that absorbs the error so `/control/status`'s
+  `audio_decoder.discarded` keeps telling the truth, and the suite pins that the
+  worker's `decode_error` event is never set. The repo does not vendor aiortc, so this follows the
   integration's model: an import-time replacement carrying an import-time compatibility
   guard, which refuses to apply if either decoder class or method moved, if it is being
-  applied twice, if upstream has grown its own exception handling (the shape a fix to the
-  second half would take), or if either decoder's declared sample rate moved (the
+  applied twice, if `OpusDecoder.decode` has grown its own exception handling, or if
+  either decoder's declared sample rate moved (the
   status field's shape-to-codec mapping depends on 8000/48000). The guard is exercised by
-  the every-bridge-module-imports CI job and by `tests/test_opus_decoder_patch.py`. Not
-  fixed in aiortc 1.15.0 (the pin) or in upstream `main`.
+  the every-bridge-module-imports CI job and by `tests/test_opus_decoder_patch.py`. The
+  guard inspects `OpusDecoder.decode` only: a change one level up, in `decoder_worker`,
+  does not trip it and is caught by the thread test instead (it calls the real worker,
+  so a signature change there fails the suite).
 - **Stopped mutating aiohttp's `ClientSession`.** The heartbeat patch used to assign
   `session.ws_connect = ...` and `session._telus_hb_patched = True`; aiohttp warns on
   any attribute outside its `ATTRS` and that surface is slated to close in 4.0. It now

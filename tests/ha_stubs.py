@@ -348,12 +348,25 @@ class DeviceInfo(dict):
     integration ran on 2026.11, because the base entity built a dict and passed
     it positionally -- legal for the old TypedDict, fatal for the dataclass.
     This stand-in refuses the positional form for the same reason upstream
-    does, so the suites fail the way Home Assistant fails. Dict access stays,
-    as upstream keeps a `[]`/`.get()` compatibility layer for now.
+    does, so the suites fail the way Home Assistant fails. Dict READ access
+    stays, as upstream keeps a `[]`/`.get()` compatibility layer for now.
+
+    WRITING through that layer (`info["via_device_id"] = ...`) is refused here,
+    ahead of upstream: Home Assistant logs "sets `DeviceInfo[...]`; set the
+    attribute instead ... will stop working in 2027.12" for it today and removes
+    it then. A warning in a log nobody tails is how the positional form above
+    reached production, so the stand-in fails now what Home Assistant fails
+    later. Every field goes in through the constructor.
     """
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        raise TypeError(
+            f"DeviceInfo[{key!r}] = ... : item assignment on a built DeviceInfo "
+            "stops working in Home Assistant 2027.12; pass every field to the "
+            "constructor as a keyword")
 
 
 def callback(func: Any) -> Any:
@@ -1291,13 +1304,13 @@ def install() -> None:
             SelectSelectorMode=SelectSelectorMode, TextSelector=TextSelector,
             TextSelectorConfig=TextSelectorConfig, TextSelectorType=TextSelectorType)
 
-    # voluptuous and async_timeout: CI installs aiohttp and nothing else, so
-    # both are stubbed. async_timeout.timeout has the same async-context-manager
-    # contract as asyncio.timeout on the interpreters this repo targets, so the
-    # stdlib one IS the stub.
+    # voluptuous: CI installs aiohttp and nothing else, so it is stubbed.
+    # `async_timeout` is deliberately NOT stubbed: the integration does not
+    # declare it and must use `asyncio.timeout`, so an `import async_timeout`
+    # creeping back in fails these suites with ModuleNotFoundError instead of
+    # working only for as long as some unrelated package keeps pulling it in.
     _module("voluptuous", Schema=VolSchema, Required=VolRequired,
             Optional=VolOptional, Exclusive=VolExclusive, Invalid=VolInvalid)
-    _module("async_timeout", timeout=asyncio.timeout)
 
     # `const.py` reads three names off pyalarmdotcomajax; the flow, service and
     # platform modules read the exceptions, OtpType, the device-model classes

@@ -35,7 +35,7 @@ From `manifest.json`:
 | `integration_type` | `hub` |
 | `iot_class` | `cloud_polling` |
 | `config_flow` | `true` |
-| `dependencies` | none |
+| `dependencies` | `http` (the signed clip-link view registers on Home Assistant's HTTP server) |
 | `requirements` | `pyalarmdotcomajax==0.5.13` |
 
 The config-entry schema is at **version 4** (see [Config-entry

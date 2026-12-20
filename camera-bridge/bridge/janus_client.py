@@ -320,7 +320,7 @@ class JanusCameraSession:
                 asyncio.ensure_future(self._pump_audio_track(track))
             else:
                 # A track this bridge does not consume must still be DRAINED, not
-                # merely ignored. aiortc 1.15 auto-creates a recvonly transceiver
+                # merely ignored. aiortc auto-creates a recvonly transceiver
                 # for every m-line the remote offers and __connect() starts its
                 # receiver unconditionally: a per-track decoder thread spawns and
                 # decoder_worker pushes every decoded frame into

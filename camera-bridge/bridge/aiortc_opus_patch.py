@@ -62,14 +62,27 @@ survivable. `aiortc/codecs/h264.py`'s `H264Decoder.decode` wraps its decode in
 `try/except av.FFmpegError`, logs `H264Decoder() failed to decode, skipping
 package` and returns `[]` -- one bad packet is dropped and the decoder carries
 on (43 such warnings on this account's live doorbell, zero dead video threads).
-`aiortc/codecs/opus.py`'s `OpusDecoder.decode` has NO handler at all, and
-nothing downstream supplies one: `rtcrtpreceiver.decoder_worker`'s `while True`
-does not catch either, and that function IS the thread target. So a single
-undecodable packet does not cost a packet -- it raises straight out of the
-thread and kills the session's `audio-decoder` thread permanently. It is started
-exactly once, in `RTCRtpReceiver._start()`, with no restart path.
+`aiortc/codecs/opus.py`'s `OpusDecoder.decode` has NO handler at all. Under
+aiortc 1.15.0 nothing downstream supplied one either:
+`rtcrtpreceiver.decoder_worker`'s `while True` did not catch, and that function
+IS the thread target. So a single undecodable packet did not cost a packet -- it
+raised straight out of the thread and killed the session's `audio-decoder`
+thread permanently. It is started exactly once, in `RTCRtpReceiver._start()`,
+with no restart path.
 
-What that looked like in production, before any of this: the doorbell's
+aiortc 1.17.2 (the pin) closes that hole one level ABOVE this patch:
+`decoder_worker` now wraps `decoder.decode()` in `except av.FFmpegError`, logs
+a WARNING per packet, sets a `decode_error` event (which the receiver turns
+into a PLI for video and ignores for audio) and carries on. `OpusDecoder.decode`
+itself is unchanged, which is why the guard below -- it inspects that method --
+still passes. The handler in this module is therefore no longer the only thing
+between a bad packet and a dead thread, but it must stay the layer that catches
+it: upstream's drop is uncounted and logs once PER PACKET, and on this account,
+where the Opus payload type carries mu-law, that is ~50 WARNINGs a second and
+no number anywhere. tests/test_opus_decoder_patch.py pins that the worker's
+event is never set while this patch is applied.
+
+What that looked like in production, on 1.15.0 and before this module: the doorbell's
 published AAC track was *pure silence* -- 9,572,352 of 9,572,352 samples at the
 s16 noise floor over a 200 s measurement, `max_volume == mean_volume`, not one
 nonzero sample. Every "audio" sample the bridge published came from the sink's
@@ -99,9 +112,8 @@ the codec actually in use beside its `audio_format`. `decoded_opus`,
 `decoded_pcmu` and `discarded` are total: every packet this module sees lands in
 exactly one of them.
 
-Neither aiortc 1.15.0 (the pin) nor upstream `main` fixes the missing handler:
-their `OpusDecoder.decode` is byte-identical, and `decoder_worker` is unchanged.
-The repo does not vendor aiortc, so this follows the same model as the
+Nothing upstream replaces the codec selection, and the worker-level handler
+described above does not replace the counting. The repo does not vendor aiortc, so this follows the same model as the
 integration's three `telus_*_patch.py` modules -- an import-time monkeypatch
 carrying an import-time compatibility guard, kept honest by the CI job that
 imports every bridge module (see AGENTS.md and docs/development.md).

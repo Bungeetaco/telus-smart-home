@@ -319,7 +319,7 @@ async def test_encoder_failure_is_not_renegotiated(tmp):
 async def test_stale_nonce_is_handled_by_the_middleware(tmp):
     """A doorbell rotating its nonce (401 stale=true) costs nothing.
 
-    Pins what reading aiohttp 3.14.3's DigestAuthMiddleware showed: it does not
+    Pins what reading aiohttp's DigestAuthMiddleware showed: it does not
     inspect `stale` at all -- any 401 carrying a Digest challenge replaces its
     cached challenge and retries the request once, with `nc` restarting at 1,
     which is exactly the right answer to stale=true. So the clip must arrive
