@@ -8,6 +8,7 @@ starts polling the account, or a websocket left open by every failed setup.
 
 from __future__ import annotations
 
+import threading
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
@@ -284,3 +285,29 @@ async def test_diagnostics_redact_what_this_integration_stores(hass: HomeAssista
         assert secret not in text, f"{secret!r} is in the diagnostics dump"
     assert dump["config_entry"]["options"]["call_enabled"] is True
     assert dump["telus"]["auth_health"] == "ok"
+
+
+async def test_vendored_platforms_are_imported_off_the_event_loop_before_setup(hass: HomeAssistant, mock_hub) -> None:
+    """A platform's setup runs in the event loop and must find nothing left to
+    import: Home Assistant reports an import made there, and it stalls the loop."""
+    from custom_components.telus_smarthome_alarmdotcom import upstream_platform
+
+    entry = make_entry(hass)
+    prepared: list[tuple[str, bool]] = []
+    real_prepare = upstream_platform.prepare
+
+    def recording_prepare(platform):
+        prepared.append((platform, threading.current_thread() is threading.main_thread()))
+        return real_prepare(platform)
+
+    seen_at_forward: list[int] = []
+
+    async def forward(config_entry, platforms):
+        seen_at_forward.append(len(prepared))
+
+    with patch.object(upstream_platform, "prepare", recording_prepare):
+        await setup(hass, entry, mock_hub, AsyncMock(side_effect=forward))
+
+    assert {platform for platform, _ in prepared} == set(upstream_platform.VENDORED_PLATFORMS)
+    assert not [platform for platform, on_loop in prepared if on_loop], "imported in the event loop"
+    assert seen_at_forward == [len(upstream_platform.VENDORED_PLATFORMS)]

@@ -52,6 +52,22 @@ PLATFORMS_WITH_CLEANUP = frozenset(
     {"alarm_control_panel", "binary_sensor", "button", "climate", "cover", "light", "lock", "sensor", "valve"}
 )
 
+# Every platform with a vendored half. Entry setup imports and fences all of
+# them in one executor job before any platform is set up (`preload`): importing
+# a module is blocking work, and a platform's setup runs in the event loop.
+VENDORED_PLATFORMS = (
+    "alarm_control_panel",
+    "binary_sensor",
+    "button",
+    "climate",
+    "cover",
+    "event",
+    "light",
+    "lock",
+    "sensor",
+    "valve",
+)
+
 # Vendored entity classes that are not added, by platform. Each reports on a
 # vendored feature that is constructed here but never started.
 SKIPPED_ENTITY_CLASSES: dict[str, frozenset[str]] = {
@@ -70,7 +86,9 @@ async def _cleanup_disabled(*args: Any, **kwargs: Any) -> None:
 
 def prepare(platform: str) -> Any:
     """Import a vendored platform module and fence it. Idempotent."""
-    module = importlib.import_module(f".upstream.{platform}", __package__)
+    # The absolute name, so that Home Assistant's check for imports made in the
+    # event loop recognises a module `preload` has already imported.
+    module = importlib.import_module(f"{__package__}.upstream.{platform}")
 
     if platform in PLATFORMS_WITH_CLEANUP:
         if not hasattr(module, _CLEANUP_NAME):
@@ -85,6 +103,12 @@ def prepare(platform: str) -> Any:
             raise RuntimeError(f"upstream.{platform} no longer has {class_name}; update SKIPPED_ENTITY_CLASSES.")
 
     return module
+
+
+def preload() -> None:
+    """Import and fence every vendored platform. Blocking: run in an executor."""
+    for platform in VENDORED_PLATFORMS:
+        prepare(platform)
 
 
 async def async_setup_upstream_platform(

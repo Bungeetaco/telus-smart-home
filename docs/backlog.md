@@ -844,10 +844,10 @@ and evidence. Grouped by whether anything can actually be done about them.
 - **E86** (open, minor, upstream) - aiortc's rate estimator accumulates
   RateBucket objects, ~3 MB per 330 s; invisible under jemalloc, worth an
   upstream check.
-- **E116** (open) - the vendored library signs in, reads devices under the
-  registry's ids and holds a websocket on the live account. Not yet observed:
-  Home Assistant migrating the existing entry, the websocket's planned
-  replacement, commands. The entry says how each would fail and the way back.
+- **E116** (open) - the vendored core signs in, migrates an existing entry
+  without losing an entity, and holds and replaces its websocket on the live
+  account. Not yet observed: commands, and a reconnect after an unplanned
+  close.
 - **E112** (open, reference) - what the vendored parent integration has that
   this integration leaves off, and what it would cost to turn each on.
 - **E117** (open) - no Skybell HD settings; **E118** (open, minor) - a vendored
@@ -1522,21 +1522,25 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
     also reports sensors the previous core hid (its subtype blacklist is
     gone), so new entities appear for them.
 
+  And in a running Home Assistant, on the first start of the vendored core:
+  - **The migration of an existing entry** from schema 4.1 to 5.2. All 45
+    registry entities kept their entity ids; the twelve sub-entities
+    (malfunction, debug) were carried to the new unique ids; the data keys,
+    the clip-link secret among them, were kept; nothing was duplicated. The
+    door and motion sensors read as door and motion; the panel's glass-break
+    sensor reads as `glass_break`, where the previous core reported
+    `vibration`.
+  - **The planned websocket replacement**: 4m30s after the first connection, a
+    fresh token and a new connection 0.35 s later.
+
   Not observed, each with a concrete way to fail:
-  - **A running Home Assistant migrating the existing entry.** The migration is
-    tested against a synthetic registry of the same shape. A miss would show as
-    duplicate sub-entities (malfunction, debug) next to dead originals; with the
-    orphan cleanup off, nothing is deleted either way.
-  - **The planned websocket replacement at 4m30s** and the reconnect after the
-    server's ~6 minute close: the window was too short to reach either. If a
-    replacement fails, the Auth Health sensor reads `telus_error` and state
-    follows the periodic full refresh until the reconnect succeeds.
+  - **The reconnect after an unplanned close.** The planned replacement keeps
+    the server's ~6 minute close from happening, so that path has not run. If
+    it fails, the Auth Health sensor reads `telus_error` and state follows the
+    periodic full refresh until a reconnect succeeds.
   - **Commands.** Arming, disarming and the lock have only been exercised
     through the previous core. Each has a real-world effect and needs the
     operator present.
-  - **Device classes of the existing zone sensors.** The door/window
-    classification is by sensor name, in the vendored word lists; a sensor
-    whose name matched the previous lists and not these would change class.
 
   A release that raises the entry schema cannot be rolled back by reinstalling
   the old code: the previous release refuses a version 5 entry. The way back is
@@ -1572,9 +1576,10 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   declaring it,** and declares `typer`, whose current releases no longer bring
   `click` in. `manifest.json` here declares `click` itself. Both exist only for
   the library's command-line tool, which Home Assistant never runs, yet the
-  library imports them at package import. Installing the requirements replaces
-  the `typer` Home Assistant ships with a newer one for the whole Python
-  environment. Worth reporting to the parent: make the CLI imports lazy.
+  library imports them at package import. On a Home Assistant that ships an
+  older `typer` than the library asks for, installing the requirements
+  replaces it for the whole Python environment. Worth reporting to the parent:
+  make the CLI imports lazy.
 
 - **E121 (open) The vendored library does not read `Retry-After`.** A 429 at
   sign-in is reported as "service unavailable" and Home Assistant retries setup

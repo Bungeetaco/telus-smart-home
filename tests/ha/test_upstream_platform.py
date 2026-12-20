@@ -42,6 +42,24 @@ def test_every_platform_runs_its_vendored_half_or_is_known_not_to() -> None:
         source = (integration / f"{platform}.py").read_text()
         runs_vendored = f'async_setup_upstream_platform("{platform}"' in source
         assert runs_vendored != (platform in FORK_ONLY), platform
+    # What entry setup imports ahead of the platforms is exactly that set.
+    assert set(upstream_platform.VENDORED_PLATFORMS) == {str(p) for p in PLATFORMS} - FORK_ONLY
+
+
+def test_vendored_modules_are_imported_by_their_absolute_name(monkeypatch) -> None:
+    """Home Assistant only recognises an already-imported module by its full
+    name; a relative one is reported as a blocking import in the event loop."""
+    names: list[tuple] = []
+
+    def record(name, package=None):
+        names.append((name, package))
+        return types.SimpleNamespace(**{CLEANUP: AsyncMock()})
+
+    monkeypatch.setattr(upstream_platform.importlib, "import_module", record)
+
+    upstream_platform.prepare("lock")
+
+    assert names == [("custom_components.telus_smarthome_alarmdotcom.upstream.lock", None)]
 
 
 @pytest.mark.parametrize("platform", sorted(upstream_platform.PLATFORMS_WITH_CLEANUP))

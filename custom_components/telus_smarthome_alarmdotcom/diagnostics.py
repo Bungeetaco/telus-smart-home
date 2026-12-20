@@ -46,6 +46,13 @@ FORK_TO_REDACT = {
 }
 
 
+def _import_upstream_diagnostics() -> Any:
+    """Import the vendored diagnostics module. Blocking: run in an executor."""
+    from .upstream import diagnostics as upstream_diagnostics
+
+    return upstream_diagnostics
+
+
 def _fork_state(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     hub = ((hass.data.get(DOMAIN) or {}).get(entry.entry_id) or {}).get(DATA_HUB)
     if hub is None:
@@ -59,7 +66,7 @@ def _fork_state(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
-    from .upstream import diagnostics as upstream_diagnostics
+    upstream_diagnostics = await hass.async_add_import_executor_job(_import_upstream_diagnostics)
 
     dump = await upstream_diagnostics.async_get_config_entry_diagnostics(hass, entry)
     dump["telus"] = _fork_state(hass, entry)
@@ -70,7 +77,7 @@ async def async_get_device_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry, device: DeviceEntry
 ) -> dict[str, Any]:
     """Return diagnostics for one device's page."""
-    from .upstream import diagnostics as upstream_diagnostics
+    upstream_diagnostics = await hass.async_add_import_executor_job(_import_upstream_diagnostics)
 
     dump = await upstream_diagnostics.async_get_device_diagnostics(hass, entry, device)
     dump["telus"] = _fork_state(hass, entry)

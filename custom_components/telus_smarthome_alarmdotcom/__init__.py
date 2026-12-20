@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+from typing import Any
 
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
@@ -90,18 +91,34 @@ _UNIQUE_IDS_WITHOUT_SUCCESSOR = {
 }
 
 
+def _import_vendored() -> tuple[Any, Any, Any, Any, Any]:
+    """Import the vendored package and everything entry setup takes from it.
+
+    Blocking. Also imports and fences every vendored platform, so that no
+    platform's setup has an import left to do in the event loop.
+    """
+    from . import upstream, upstream_platform
+    from .hub import TelusHub
+    from .upstream.activity_history import ActivityFeedTracker
+    from .upstream.auto_off import AutoOffManager
+
+    import _telus_pyalarmdotcomajax as pyadc
+
+    upstream_platform.preload()
+    return upstream, TelusHub, ActivityFeedTracker, AutoOffManager, pyadc
+
+
 async def async_setup_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
     """Set up TELUS Smart Home from a config entry."""
 
     # Imported here, not at module level: the vendored package pulls in the
     # embedded library and most of Home Assistant's platform modules, and the
     # fork's own modules (and their tests) must stay importable without it.
-    from . import upstream
-    from .hub import TelusHub
-    from .upstream.activity_history import ActivityFeedTracker
-    from .upstream.auto_off import AutoOffManager
-
-    import _telus_pyalarmdotcomajax as pyadc
+    # In an executor: these imports read about a hundred files, and this
+    # coroutine runs in the event loop.
+    upstream, TelusHub, ActivityFeedTracker, AutoOffManager, pyadc = await hass.async_add_import_executor_job(
+        _import_vendored
+    )
 
     if DOMAIN not in hass.data:
         LOGGER.info(STARTUP_MESSAGE)
@@ -274,7 +291,7 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
         )
         return False
 
-    from . import upstream
+    upstream = (await hass.async_add_import_executor_job(_import_vendored))[0]
 
     if config_entry.version < ENTRY_VERSION:
         if not await upstream.async_migrate_entry(hass, config_entry):

@@ -189,7 +189,11 @@ code for them sits unused in `upstream/`:
 
 `async_setup_entry` (in `__init__.py`) runs the following, in order. The
 vendored package is imported inside the function, not at module level, so this
-project's own modules stay importable without it.
+project's own modules stay importable without it. The import is one executor
+job that also imports and fences every vendored platform module
+(`upstream_platform.preload`): a platform's setup runs in the event loop, and
+an import left for it to do there stalls the loop and is reported by Home
+Assistant as a blocking call.
 
 1. **Clip-link secret.** If the entry has no `clip_link_secret`, generate a
    32-byte hex secret and persist it into `config_entry.data`. This secret signs
