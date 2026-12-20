@@ -390,12 +390,16 @@ display names from `device.name` plus each platform's `_device_type_name` litera
 
 
 
-**Python moves in lockstep.** CI's `setup-python` mirrors the runtime image
-(`camera-bridge/Dockerfile`'s `FROM python:<ver>-slim`); testing on an
-interpreter the container does not run is worse than not testing. Renovate
-reports both under the dep name `python` and is configured to group them into a
-single reviewed PR, so never bump one alone. A runtime interpreter bump for a
-24/7 service is not auto-merged.
+**Two interpreters, each pinned to what it tests.** The three bridge CI jobs
+(deps, imports, tests) mirror the runtime image (`camera-bridge/Dockerfile`'s
+`FROM python:<ver>-slim`, 3.15); testing on an interpreter the container does not
+run is worse than not testing, so the Dockerfile and those three jobs move in one
+change. The two integration jobs (patch guard, integration tests) mirror the
+interpreter **Home Assistant** runs (3.14 as of 2026.12), because that is where
+integration code executes; they move when Home Assistant does. Renovate reports
+all five jobs and the Dockerfile under the dep name `python` and groups them into
+a single reviewed PR: take the bridge half and revert the integration jobs in
+that PR. A runtime interpreter bump for a 24/7 service is not auto-merged.
 
 ## Keeping the docs current
 

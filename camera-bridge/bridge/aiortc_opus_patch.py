@@ -260,13 +260,13 @@ if getattr(_orig_decode, _PATCH_MARKER, False):
 # table means the body grew a try/except or a with-block -- most likely upstream
 # fixing this -- and the patch must be re-reviewed rather than layered on top of
 # a handler that already returns []. co_exceptiontable exists on CPython 3.11+;
-# the Dockerfile and every CI job pin 3.14, and they are required to match.
+# the Dockerfile and every bridge CI job pin 3.15, and they are required to match.
 _exception_table = getattr(_orig_decode.__code__, "co_exceptiontable", None)
 if _exception_table is None:
     raise RuntimeError(
         "Opus decode patch cannot verify the upstream shape: this interpreter "
         "has no code.co_exceptiontable (CPython 3.11+ only), but the bridge "
-        "image and CI both pin 3.14. Review the interpreter before running."
+        "image and CI both pin 3.15. Review the interpreter before running."
     )
 if _exception_table:
     raise RuntimeError(

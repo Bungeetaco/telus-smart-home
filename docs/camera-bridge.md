@@ -835,7 +835,7 @@ assertion exists to catch.
 
 Defined by `Dockerfile`, `entrypoint.sh`, and `docker-compose.yml`.
 
-- **Base image**: `python:3.14-slim`. Installs `ffmpeg`, `intel-media-va-driver`,
+- **Base image**: `python:3.15-slim`. Installs `ffmpeg`, `intel-media-va-driver`,
   and `mesa-va-drivers` (userspace VAAPI drivers for Intel and AMD, keyed off the
   runtime PCI device, so both ship unconditionally). `h264_vaapi`/`h264_nvenc` are
   already in Debian's ffmpeg; no extra package is needed for NVIDIA. All Python

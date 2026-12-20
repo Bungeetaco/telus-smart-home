@@ -876,8 +876,6 @@ and evidence. Grouped by whether anything can actually be done about them.
 - **E57**: `pyalarmdotcomajax` on PyPI is final at 0.5.13; the parent
   integration vendors its own copy now. Pinning is why nothing needs doing; the
   entry lists the triggers that would reopen it.
-- **E114**: the bridge stays on Python 3.14 while Home Assistant does, although
-  every bridge dependency has a 3.15 wheel.
 - **E107**: the doorbell's 30-60 s `no frames` blips (the E103 signature,
   ~79 in 48 h to 2026-10-05, none of them the E104 block, which takes BOTH
   cameras down together). Its LAN ping sits at 160+ ms, so the fix is at the
@@ -1520,14 +1518,20 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   - Unverified: whether the repository's hosting-side metadata meets the
     current catalogue requirements for custom integrations.
 
-- **E114 (DECIDED: hold) The bridge stays on Python 3.14.** Every pinned bridge
-  dependency resolves to a wheel on Python 3.15 (25 wheels, `--only-binary
-  :all:`, on 3.15.3), so the move is possible. It is not made because Home
-  Assistant 2026.12 runs 3.14, the CI interpreter and the runtime image are
-  required to move together, and the integration's suites should run on the
-  interpreter Home Assistant runs. Reopen when Home Assistant moves to 3.15.
-  The Opus patch's guard reads `code.co_exceptiontable`; re-check that it still
-  describes an unhandled body on the new interpreter when this is done.
+- **E114 (DONE) The bridge runs on Python 3.15; the integration's CI stays on
+  Home Assistant's interpreter.** Every pinned bridge dependency resolves to a
+  wheel on 3.15 (25 wheels, `--only-binary :all:`), and on an image built from
+  `python:3.15-slim` (3.15.3) all nineteen bridge suites pass and every bridge
+  module imports. That includes the Opus patch's guard, which reads
+  `code.co_exceptiontable`: its suite's guard test passes on 3.15, so the table
+  still distinguishes a handled body from an unhandled one there.
+
+  The interpreter is pinned in two places for two different reasons. The
+  Dockerfile and the three bridge CI jobs name the same version, because a test
+  on an interpreter the container does not run proves nothing. The two
+  integration CI jobs name the version **Home Assistant** runs (3.14 as of
+  2026.12), because that is where integration code executes; they are not moved
+  by a bridge bump. The integration suites do also pass on 3.15, run by hand.
 
 ## Minor
 - **E16 (DONE) Cache `GetDoorbellCameraList`** -- a result is reused

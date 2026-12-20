@@ -12,11 +12,11 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          # Must MIRROR the runtime image (camera-bridge/Dockerfile's FROM
-          # python:<ver>-slim). Testing on a different interpreter than the container
-          # runs is worse than not testing. Renovate reports both under the dep name
-          # "python" and is configured to group them into a single reviewed PR, so
-          # they move together -- never change one of them alone.
+          # Must MIRROR the interpreter HOME ASSISTANT runs, not the bridge image:
+          # this job tests integration code, which executes inside Home Assistant
+          # (3.14 as of 2026.12). The three bridge jobs below mirror
+          # camera-bridge/Dockerfile instead. Move this with Home Assistant's own
+          # interpreter, and move the bridge jobs with the Dockerfile.
           python-version: "3.14"
       - name: Install integration requirements (as declared in manifest.json)
         run: |
@@ -36,10 +36,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
-          # Must MIRROR the runtime image (camera-bridge/Dockerfile's FROM
-          # python:<ver>-slim), for the same reason as every other job here.
-          # Renovate groups the two under the dep name "python" -- never change
-          # one alone.
+          # Must MIRROR the interpreter HOME ASSISTANT runs (3.14 as of 2026.12),
+          # for the same reason as the job above: integration code runs inside
+          # Home Assistant, not in the bridge image.
           python-version: "3.14"
       - name: Install aiohttp
         # The ONLY third-party import in the modules these suites exercise.
@@ -72,7 +71,7 @@ jobs:
           # runs is worse than not testing. Renovate reports both under the dep name
           # "python" and is configured to group them into a single reviewed PR, so
           # they move together -- never change one of them alone.
-          python-version: "3.14"
+          python-version: "3.15"
       - name: Install bridge requirements (--only-binary catches aiortc/av bumps with no manylinux wheel)
         run: |
           python -m pip install --upgrade pip
@@ -90,7 +89,7 @@ jobs:
           # runs is worse than not testing. Renovate reports both under the dep name
           # "python" and is configured to group them into a single reviewed PR, so
           # they move together -- never change one of them alone.
-          python-version: "3.14"
+          python-version: "3.15"
       - name: Install bridge requirements
         run: |
           python -m pip install --upgrade pip
@@ -120,7 +119,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           # Must MIRROR the runtime image (camera-bridge/Dockerfile's FROM python:<ver>-slim).
-          python-version: "3.14"
+          python-version: "3.15"
       - name: Install ffmpeg
         # The bridge image ships ffmpeg; GitHub runners do not. The talkdown
         # transport shells out to it to encode each clip, so the tests need it to

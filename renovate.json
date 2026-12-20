@@ -57,7 +57,7 @@
       "allowedVersions": "<20"
     },
     {
-      "description": "CI's Python and the runtime image must move TOGETHER: the workflow's setup-python mirrors camera-bridge/Dockerfile's FROM python:<ver>-slim, and testing on an interpreter the container does not run is worse than not testing. Renovate already reports both under the dep name 'python'; this pins them into one PR and requires review, because a runtime interpreter bump for a 24/7 service is not an auto-merge.",
+      "description": "The bridge's Python moves in ONE reviewed change: camera-bridge/Dockerfile's FROM python:<ver>-slim and the three bridge jobs in the workflow (deps, imports, tests) must name the same interpreter, because testing on one the container does not run is worse than not testing. The two integration jobs are NOT part of that: they mirror the interpreter Home Assistant runs and must be left alone in a bridge bump (Renovate will propose all five; revert those two in the PR). Never auto-merge: a runtime interpreter bump for a 24/7 service needs review.",
       "matchPackageNames": [
         "python"
       ],
