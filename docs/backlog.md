@@ -845,9 +845,12 @@ and evidence. Grouped by whether anything can actually be done about them.
   RateBucket objects, ~3 MB per 330 s; invisible under jemalloc, worth an
   upstream check.
 - **E116** (open) - the vendored core signs in, migrates an existing entry
-  without losing an entity, and holds and replaces its websocket on the live
-  account. Not yet observed: commands, and a reconnect after an unplanned
-  close.
+  without losing an entity, holds and replaces its websocket, and locks,
+  unlocks, arms home and disarms on the live account. Not yet observed: arm
+  away/night and the arming options, a refused command.
+- **E123** (open) - the websocket is down about 5 % of the time: four
+  handshakes in ten hang, and the planned replacement closes the old
+  connection first.
 - **E112** (open, reference) - what the vendored parent integration has that
   this integration leaves off, and what it would cost to turn each on.
 - **E117** (open) - no Skybell HD settings; **E118** (open, minor) - a vendored
@@ -1533,14 +1536,22 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   - **The planned websocket replacement**: 4m30s after the first connection, a
     fresh token and a new connection 0.35 s later.
 
-  Not observed, each with a concrete way to fail:
-  - **The reconnect after an unplanned close.** The planned replacement keeps
-    the server's ~6 minute close from happening, so that path has not run. If
-    it fails, the Auth Health sensor reads `telus_error` and state follows the
-    periodic full refresh until a reconnect succeeds.
-  - **Commands.** Arming, disarming and the lock have only been exercised
-    through the previous core. Each has a real-world effect and needs the
-    operator present.
+  - **Recovery from a failed connection.** About four in ten handshakes
+    hang and time out (E123); the reader waited, retried and reconnected every
+    time, up to ten attempts in a row.
+  - **Commands, with the websocket connected.** The lock locked in 6.1 s and
+    unlocked in 5.1 s; the panel armed home in 2.1 s and disarmed in 1.1 s,
+    each time measured from the service call to the pushed state change. The
+    panel's own local integration reported the arm and the disarm at the same
+    instants. A lock command sent while the websocket was down was accepted
+    and showed no state change within 90 s: without a push, a command's
+    result waits for the next full refresh.
+
+  Not observed:
+  - **Arm away and arm night,** the arming options (silent, no entry delay,
+    force bypass), and a command the panel refuses.
+  - **An unplanned close by the server** of a connection that was up. The
+    planned replacement keeps the ~6 minute close from happening.
 
   A release that raises the entry schema cannot be rolled back by reinstalling
   the old code: the previous release refuses a version 5 entry. The way back is
@@ -1571,6 +1582,27 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   integration as `custom_components.alarmdotcom`; running them here means
   rewriting that import path the way the sync rewrites the library's name, and
   excluding the modules for features left off.
+
+- **E123 (open) The websocket is down about 5 % of the time, in gaps that
+  start at its planned replacement.** The vendored reader closes the old
+  connection, asks for a token and opens a new one, in that order. On the
+  TELUS endpoint about four handshakes in ten never complete and are abandoned
+  at the 10 s connect timeout. Measured over 13.5 hours of a live install: 254
+  handshakes, 101 timed out; 40 gaps totalling 42 minutes, median 29 s, longest
+  7 minutes (ten failures in a row); 38 of the 40 began at a planned
+  replacement. The failures look independent of one another, and a handshake
+  that succeeds takes 0.1 to 0.6 s. During a gap nothing is pushed: an event
+  that begins and ends inside it is lost, a command's result is not shown
+  until the next full refresh, and the Auth Health sensor still reads `ok`,
+  because only a reader that has stopped for good counts as down. The
+  previous core lost more, since it waited for the server's close and then
+  30 s. Ways to narrow it, each a patch to the vendored reader and each
+  needing a live trial: open the replacement while the old connection is
+  still being read, and swap once it is up (whether the endpoint allows two
+  connections on one session is not known); give up on a handshake after
+  2 to 3 s and retry at once with the same token, which costs no extra token
+  request; show a reconnect in progress on a sensor. The parent's own notes
+  record the same hanging handshakes, so this is worth raising there too.
 
 - **E120 (open, minor, upstream) The vendored library imports `click` without
   declaring it,** and declares `typer`, whose current releases no longer bring
