@@ -525,6 +525,14 @@ Nothing is open.
   would separate the two). Also not established: whether a kick sent EARLIER (a shorter `DEVICE_KICK_AFTER_S`) shortens
   the outage, which one occurrence cannot say.
 
+- **E124** (DONE, ops) - the stack watcher's list of Home Assistant entities
+  named two cameras, and reported the entities of one that had left the
+  account as MISSING on every sample, which is a FAIL line every five minutes.
+  The cameras checked are now named by `STACK_WATCH_CAMERAS` (default: the one
+  bridge-served camera here), and the log and state paths come from
+  `STACK_WATCH_LOG`, `STACK_WATCH_STATE` and `STACK_WATCH_SECRET`, defaulting
+  under `$HOME`, where the script used to carry a literal home directory.
+
 - **E102** (DONE, ops) - the stack watcher failed a sample whenever the
   talkdown `failed` counter was non-zero, and that counter is cumulative per
   bridge process: two failed speaks during a transient outage kept every later
@@ -1424,8 +1432,15 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   asks for no full refresh, where the unpatched reader asked for one at every
   replacement. If no handshake completes, the reader closes and reconnects as
   before. Pinned by three tests in `tests/ha/test_library_patches.py`, each
-  proven to fail against five ways of breaking the patch. Not yet measured on
-  the live account.
+  proven to fail against five ways of breaking the patch.
+
+  Measured on the live account, the first 27 minutes after the patch went in:
+  six planned replacements, none with a disconnect. Three completed on the
+  first handshake (0.3 to 0.6 s) and three after hung ones (3.5 s and 3.6 s
+  after one, 9.1 s after three), the old connection being read throughout.
+  Five of the eleven handshakes hung, about the rate measured before. The
+  first connection after a start still goes the parent's way: it hung once,
+  for the 10 s connect timeout, before connecting.
 
 - **E122 (reference) Where the previous core's fixes live now.** Entries that
   name `controller.py`, `base_device.py`, `telus_auth_patch.py`, the two

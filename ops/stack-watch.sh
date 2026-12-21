@@ -3,8 +3,8 @@
 # One "ok"/"FAIL" line per run, appended. To read it: grep FAIL first, then skim.
 # Installed from a Claude Code session on 2026-08-25 to validate the E60/E62
 # audio-pacing fix overnight; it is not audio-specific.
-LOG=/home/bungee/telus-stack-watch.log
-STATE=/home/bungee/.telus-stack-watch.state
+LOG="${STACK_WATCH_LOG:-$HOME/telus-stack-watch.log}"
+STATE="${STACK_WATCH_STATE:-$HOME/.telus-stack-watch.state}"
 TS=$(date -Is)
 
 emit() { echo "$TS $*" >> "$LOG"; }
@@ -34,7 +34,8 @@ case "$MEM" in
 esac
 
 # --- bridge control status --------------------------------------------------
-S=$(sudo -n cat /home/bungee/homeassistant/share/telus_cam_bridge/control_secret 2>/dev/null | tr -d '\r\n')
+SECRET_FILE="${STACK_WATCH_SECRET:-$HOME/homeassistant/share/telus_cam_bridge/control_secret}"
+S=$(sudo -n cat "$SECRET_FILE" 2>/dev/null | tr -d '\r\n')
 J=$(curl -s --max-time 40 -H "Authorization: Bearer $S" http://127.0.0.1:8199/control/status 2>/dev/null)
 if [ -z "$J" ]; then
   emit "FAIL bridge-unreachable containers:$CSTAT mem=${MEM}%"
@@ -98,16 +99,20 @@ fi
 ERRS=$(sudo -n docker logs homeassistant --since 5m 2>&1 | grep -ci "telus_smarthome_alarmdotcom.*\(error\|traceback\|exception\)" || true)
 [ "${ERRS:-0}" -gt 0 ] && emit "FAIL ha-integration-errors count=$ERRS (docker logs homeassistant --since 10m | grep -i telus)"
 
+# The bridge-served cameras whose Home Assistant entities are checked, by the
+# slug in their entity ids. A camera that has left the account must leave this
+# list too, or every sample reports its entities MISSING.
+CAMERAS="${STACK_WATCH_CAMERAS:-living_room}"
+
 # Name the entities that matter rather than counting: this account has ~15
 # permanently-unavailable entities by design (the privacy switches, because no
 # camera here is privacy-capable), so a count threshold is noise.
 DEAD=$(timeout 45 sudo -n docker exec homeassistant python3 -c "
 import sqlite3
-WATCH=('sensor.doorbell_stream_state','sensor.living_room_stream_state',
-       'sensor.doorbell_audio_state','sensor.living_room_audio_state',
-       'sensor.doorbell_dropped_frames','sensor.living_room_dropped_frames',
-       'binary_sensor.telus_smart_home_integration_camera_bridge',
-       'camera.doorbell','camera.living_room')
+CAMS='$CAMERAS'.split()
+WATCH=tuple(['binary_sensor.telus_smart_home_integration_camera_bridge']
+            +[t%c for c in CAMS for t in ('sensor.%s_stream_state','sensor.%s_audio_state',
+                                          'sensor.%s_dropped_frames','camera.%s')])
 # event.doorbell_button_press is deliberately NOT watched: an EventEntity reads
 # 'unknown' until its first event, which is the normal resting state here.
 c=sqlite3.connect('file:/config/home-assistant_v2.db?mode=ro',uri=True)
@@ -119,7 +124,7 @@ rows=dict(c.execute(q,WATCH))
 # poll of a camera that already has frames has nothing to compare against. Only
 # 'unavailable' or a missing entity is a fault there. Everything else treats
 # 'unknown' as a fault, and a fresh HA restart can show it for one sample.
-SOFT=('sensor.doorbell_audio_state','sensor.living_room_audio_state')
+SOFT=tuple('sensor.%s_audio_state'%c for c in CAMS)
 bad=[k+'='+(rows.get(k) or 'MISSING') for k in WATCH
      if rows.get(k) in (None,'unavailable') or
         (rows.get(k)=='unknown' and k not in SOFT)]

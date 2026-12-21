@@ -12,7 +12,11 @@ per-interval deltas, publisher liveness, the frame-to-publish lag, consecutive
 failures and last error; the talkdown counters; the bridge and Home Assistant
 containers' running state, restart count and start time; the bridge's memory
 against its limit; Home Assistant integration errors; and whether the key
-entities have gone unavailable.
+entities have gone unavailable. The cameras whose entities are checked are
+named by `STACK_WATCH_CAMERAS` (entity-id slugs, space separated; default
+`living_room`). The log, the state file and the bridge's control-secret file
+default to paths under `$HOME` and can be set with `STACK_WATCH_LOG`,
+`STACK_WATCH_STATE` and `STACK_WATCH_SECRET`.
 
 Reading it: `grep FAIL <logfile>` first, then skim. Known-benign FAIL sources
 are listed in the script header comments beside the thresholds that produce
