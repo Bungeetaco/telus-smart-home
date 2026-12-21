@@ -32,12 +32,13 @@ piped back into `crontab -`. The script needs passwordless sudo for `docker`
 and for reading the bridge's control secret; both are prerequisites of the
 deployment itself, not extra grants for the watcher.
 
-### Honest status (backlog E75)
+### Reading a FAIL
 
-This is shell written quickly against a live system. It has already produced
-three false positives, each the same mistake: alerting on a state the system
-defines as normal. Each is fixed and commented in the script, but the remaining
-conditions have not been systematically checked against what the entities and
-the control API actually promise, and the script has no test suite. Treat a
-novel FAIL line with suspicion in both directions: it may be real, and it may
-be the fourth instance of that mistake.
+The script has no test suite, and its false positives so far were all the same
+mistake: alerting on a state the system defines as normal. Each is fixed and
+commented in the script. Treat a novel FAIL line with suspicion in both
+directions: it may be real, and it may be another instance of that mistake.
+
+The talkdown check counts failures that are new since the previous sample. The
+bridge's `failed` counter is cumulative for the life of its process, so a raw
+non-zero test would repeat one old failure on every later line.

@@ -213,16 +213,16 @@ bridge; the camera bridge is patched to be unreachable.
 | `test_hub.py` | `TelusHub`: the vendored hub unloads this integration's platform list; it signs in to TELUS with the stored token; refresh outcomes become auth health, a refused endpoint is not an auth problem, a dead event connection shows and clears but never hides a needed reauth; a device Alarm.com stopped listing is removed, while one the bridge registered (recognised by its stamp alone, the bridge being down) or currently reports is kept; `async_shutdown()` releases the hub without unloading platforms. |
 | `test_upstream_platform.py` | The fences: every vendored module that runs the orphan cleanup is in the fenced list; every platform either runs its vendored half or is known not to have one; `prepare()` replaces the cleanup with one that removes nothing and refuses a platform whose cleanup or skipped class went missing; entities of features left off are not added. |
 | `test_config_flow.py` | The config and options flows as this integration runs them: a new entry is a TELUS entry keyed by the account email, with trimmed credentials and no provider field; the same account cannot be added twice; each retry releases the previous attempt's session; reauth keeps everything else the entry holds (the clip-link secret above all), signs in with the stored trusted-device token and syncs the bridge; reauth as a different account changes nothing; reconfigure updates in place; an entry with no provider is made TELUS before anything is sent; the options offer one refresh interval with its floor and end in the call settings. |
-| `test_library_patches.py` | The two patches on the vendored library: a refused password is bad credentials, a refusal after the password was accepted or a landing elsewhere is not; ordinary reconnects keep the parent's schedule above a floor, and connections that die at once back off whatever the attempt count. A sync that silently dropped either patch would still import and run. |
+| `test_library_patches.py` | The three patches on the vendored library: a refused password is bad credentials, a refusal after the password was accepted or a landing elsewhere is not; ordinary reconnects keep the parent's schedule above a floor, and connections that die at once back off whatever the attempt count; the planned replacement is open before the old connection is closed, a hanging handshake is retried with the same token while the old connection is still read, and when no replacement can be opened the reader reconnects the ordinary way. A sync that silently dropped a patch would still import and run. |
 
 **Not covered here:** the vendored platforms' entities against real library
 resources (the hub in these suites is a mock that reports no devices), and the
 parent project's own test suite, which is not run against the vendored copy.
-And nothing here signs in. The TELUS sign-in sequence, the websocket URL form
-and the match between the library's ids and an existing registry were checked
-once against a live account with the library on its own; after a sync that
-touches the library's sign-in or websocket code, that check is repeated by
-hand (backlog E116).
+And nothing here signs in. The TELUS sign-in sequence, the websocket URL form,
+the migration of an existing entry and the lock and panel commands were
+checked against a live account (backlog E116); after a sync that touches the
+library's sign-in or websocket code, the sign-in and a websocket replacement
+are checked again by hand on a live install.
 
 ### Keeping the tests current
 
@@ -354,7 +354,7 @@ Upstream versions are surfaced automatically, but applied deliberately. The setu
 **Checking the integration against Home Assistant's own rules.** `hassfest`, the
 validator Home Assistant runs on its core integrations, also accepts a custom
 integration and is the authority on the manifest, the declared dependencies and
-the translation files. CI does not run it (backlog E113), so run it by hand
+the translation files. CI does not run it, so run it by hand
 after touching `manifest.json`, `services.yaml`, `strings.json` or
 `translations/`, or after adding an import of another Home Assistant component:
 

@@ -44,7 +44,8 @@ From `manifest.json`:
 The requirements are what the vendored library imports. The library itself is
 not one of them: it ships inside the integration. `click` is declared here
 although the vendored manifest does not list it, because the library imports
-it.
+it. `click` and `typer` serve only the library's command-line tool, which Home
+Assistant never runs, but the library imports both when it is imported.
 
 The config-entry schema is at **version 5.2** (see [Config-entry
 migrations](#config-entry-migrations)). The minimum Home Assistant version is
@@ -103,13 +104,14 @@ library is imported by a top-level name from a directory the vendored package
 puts on `sys.path`, and two copies under one name would be whichever loaded
 first.
 
-Two patches are applied, each restoring behaviour this integration depends on
+Three patches are applied, each giving behaviour this integration depends on
 and the parent does not have:
 
 | Patch | What it changes |
 | --- | --- |
 | `01-telus-signin-classification.patch` | In the TELUS sign-in, a refusal of the session check, or a sign-in that does not land on the dashboard, raises `UnexpectedResponse` and not `AuthenticationFailed`. Only the password step is a verdict on the credentials (see [TELUS SSO authentication](#telus-sso-authentication)). |
 | `02-websocket-reconnect-floor.patch` | The wait before a websocket reconnect never goes below 2 s, and a connection that is closed within 30 s of opening backs off on its own count, from 30 s doubling to five minutes. Unpatched, each successful handshake resets the wait to almost nothing, so a server that accepts and hangs up at once is retried every few seconds. |
+| `03-websocket-replace-before-close.patch` | The planned replacement of the websocket opens the new connection while the old one is still being read, and closes the old one only once the new one is up. A handshake that has not completed in 3 s is given up and tried again with the same token, up to five times. Unpatched, the old connection is closed first; on the TELUS endpoint about four handshakes in ten hang, and each hang was time with no live updates. A replacement that succeeds this way asks for no full refresh, since nothing was missed. If none of the handshakes completes, the reader closes and reconnects as the parent does. |
 
 `tools/sync_upstream.py --check` verifies the tree against its record: every
 file's hash, no file added or missing, the patch set unchanged, and that
@@ -423,6 +425,8 @@ whose Alarm.com entities were built on an older library:
   motion-sensitivity and LED-colour selects, the `_outdoor_chime_onoff`
   switch). The patterns are anchored to the Alarm.com id shape, so this
   project's bridge-served settings entities in the same domains are untouched.
+  Those doorbell settings (Skybell HD chime, motion sensitivity and LED) have
+  no replacement: the vendored library has no such extension.
 
 The registry step runs in the migration, which Home Assistant finishes before
 it sets up any platform: an entity still carrying its old id when its platform
@@ -482,8 +486,21 @@ aiohttp then sends a WS ping every 60 s and fails fast if the pong is missing,
 which detects a silently dropped connection promptly.
 
 The URL form the vendored library connects with (`/?f=1&auth=<token>`) is
-accepted on a live TELUS account: a connection made with it stays up. The
-planned replacement at 4m30s has not been watched on this account.
+accepted on a live TELUS account: a connection made with it stays up.
+
+The library replaces the connection 4m30s after its token was issued, ahead of
+the server's close at about five minutes. The replacement is opened before the
+old connection is closed (patch 03 above), so a replacement that works leaves
+no gap; the log line is `Replaced WebSocket connection`. While the reader is
+between connections for any other reason, nothing is pushed: state follows the
+full refresh (`full_state_poll_interval`), a change that begins and ends inside
+the gap is not seen, and the Auth Health sensor keeps reading `ok`, because
+only a reader that has stopped for good counts as down.
+
+The library does not read `Retry-After`. A `429` at sign-in is reported as
+service unavailable and Home Assistant retries setup on its own schedule; a
+`429` during a refresh is logged and the next refresh runs at the configured
+interval. The bridge's hold does not cover the integration's own session.
 
 > A documented dead end: the live portal connects with extra query params
 > (`?f=1&…&ver=A`). Mirroring them in full was **rejected** by the server on the
@@ -547,11 +564,12 @@ re-enters credentials that were correct all along. The step 3 refusal and the
 step 4 wrong landing are what the sign-in classification patch changes; the
 parent raises `AuthenticationFailed` for both.
 
-Verified against a live TELUS account with the vendored library on its own,
-outside Home Assistant: this sign-in sequence as a whole, the bodiless session
-check included, and that the library reports the panel, the zone sensors and
-the lock under the unique ids an existing registry holds. Not yet observed: a
-running Home Assistant migrating an existing entry (backlog E116).
+Verified against a live TELUS account: this sign-in sequence as a whole, the
+bodiless session check included; that the library reports the panel, the zone
+sensors and the lock under the unique ids an existing registry holds; a
+running Home Assistant migrating an existing 1.x entry without losing an
+entity; and lock, unlock, arm home and disarm, each confirmed by the pushed
+state change (backlog E116).
 
 > **Caveat:** a verification-code challenge at TELUS's own gateway is not
 > handled. The library's verification-code steps are Alarm.com's; whether a

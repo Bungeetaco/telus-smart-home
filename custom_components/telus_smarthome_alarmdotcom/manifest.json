@@ -20,5 +20,5 @@
         "pyhumps~=3.8.0",
         "typer>=0.15.2"
     ],
-    "version": "2.0.1"
+    "version": "2.0.2"
 }

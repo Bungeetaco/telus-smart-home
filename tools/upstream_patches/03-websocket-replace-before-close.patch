@@ -1,0 +1,126 @@
+--- a/_pyalarmdotcomajax/websocket/client.py
++++ b/_pyalarmdotcomajax/websocket/client.py
+@@ -77,6 +77,16 @@
+ SHORT_LIVED_CONNECTION_S = 30
+ SHORT_LIVED_BASE_WAIT_S = 30
+ 
++# TELUS fork: the planned replacement opens the new connection while the old one is still being read, and
++# only then closes the old one. On the TELUS endpoint about four handshakes in ten never complete (measured:
++# 101 of 254 over 13.5 hours, the rest answering within 0.6 s), and closing first left the integration with
++# no connection for a median 29 s, up to 7 minutes, at one replacement in four. A handshake here is given up
++# after WS_REPLACE_HANDSHAKE_TIMEOUT_S and tried again with the same token, so no attempt costs a token
++# request. All of them fit before the server's own close, about 5m08s after the token was issued. If none
++# succeeds the reader falls back to closing and reconnecting on the ordinary schedule.
++WS_REPLACE_HANDSHAKE_TIMEOUT_S = 3
++WS_REPLACE_HANDSHAKES = 5
++
+ 
+ def reconnect_wait_s(connect_attempts: int, short_lived_connections: int, jitter: float) -> int:
+     """Seconds to wait before the next connection attempt. ``jitter`` is a random number in [0, 1)."""
+@@ -162,6 +172,7 @@
+         self._event_history: deque = deque(maxlen=EVENT_HISTORY_MAXLEN)
+ 
+         self._initialized = False
++        self._outgoing_close: asyncio.Task | None = None
+ 
+     @property
+     def connected(self) -> bool:
+@@ -276,8 +287,11 @@
+                 stage_started = token_issued_at
+                 planned_refresh = False
+                 async with contextlib.AsyncExitStack() as connection:
++                    # Each websocket lives in a stack of its own, so a replaced one can be closed while its
++                    # successor stays open.
++                    link = await connection.enter_async_context(contextlib.AsyncExitStack())
+                     async with asyncio.timeout(WS_CONNECT_TIMEOUT_S):
+-                        websocket = await connection.enter_async_context(
++                        websocket = await link.enter_async_context(
+                             self._bridge.ws_connect(f"{self._ws_endpoint}/?f=1&auth={self._token}")
+                         )
+                     stage = "event stream"
+@@ -296,15 +310,30 @@
+ 
+                     connect_attempts = 1
+                     log.info("[EVENT READER] Connected to WebSocket")
+-                    remaining = max(0, WS_TOKEN_LIFETIME_S - (time.monotonic() - token_issued_at))
+-                    try:
+-                        async with asyncio.timeout(remaining) as deadline:
+-                            await self._read_messages(websocket)
+-                    except TimeoutError:
+-                        if not deadline.expired():
+-                            raise
+-                        planned_refresh = True
++                    while True:
++                        remaining = max(0, WS_TOKEN_LIFETIME_S - (time.monotonic() - token_issued_at))
++                        try:
++                            async with asyncio.timeout(remaining) as deadline:
++                                await self._read_messages(websocket)
++                        except TimeoutError:
++                            if not deadline.expired():
++                                raise
++                        else:
++                            break
++
+                         log.debug("[EVENT READER] Rotating WebSocket before token expiry.")
++                        successor = await self._open_successor(websocket)
++                        if successor is None:
++                            # Close this connection and reconnect, as the parent does.
++                            planned_refresh = True
++                            break
++                        old_link = link
++                        link, websocket, token_issued_at = successor
++                        connection.push_async_exit(link)
++                        # In the background: the closing handshake can take seconds, and the new
++                        # connection is already receiving.
++                        self._outgoing_close = asyncio.create_task(old_link.aclose(), name="Event Reader (close)")
++                        log.info("[EVENT READER] Replaced WebSocket connection")
+ 
+                 if planned_refresh:
+                     connect_attempts = 0
+@@ -380,6 +409,46 @@
+ 
+             await asyncio.sleep(reconnect_wait)
+ 
++    async def _open_successor(
++        self, current: aiohttp.ClientWebSocketResponse
++    ) -> tuple[contextlib.AsyncExitStack, aiohttp.ClientWebSocketResponse, float] | None:
++        """
++        Open the connection that replaces ``current``, reading ``current`` until it is open.
++
++        Returns the new connection's exit stack, the connection and the time its token was issued, or None
++        when no token or no handshake could be had; the caller then closes and reconnects.
++        """
++
++        reader = asyncio.create_task(self._read_messages(current), name="Event Reader (outgoing)")
++        try:
++            try:
++                async with asyncio.timeout(WS_TOKEN_FETCH_TIMEOUT_S):
++                    await self._authenticate()
++            except (TimeoutError, aiohttp.ClientError, UnexpectedResponse):
++                return None
++            if not self._token:
++                return None
++            token_issued_at = time.monotonic()
++            url = f"{self._ws_endpoint}/?f=1&auth={self._token}"
++
++            for _ in range(WS_REPLACE_HANDSHAKES):
++                link = contextlib.AsyncExitStack()
++                try:
++                    async with asyncio.timeout(WS_REPLACE_HANDSHAKE_TIMEOUT_S):
++                        websocket = await link.enter_async_context(self._bridge.ws_connect(url))
++                except (TimeoutError, aiohttp.ClientError):
++                    await link.aclose()
++                    continue
++                except BaseException:
++                    await link.aclose()
++                    raise
++                return link, websocket, token_issued_at
++            return None
++        finally:
++            reader.cancel()
++            with contextlib.suppress(asyncio.CancelledError, aiohttp.ClientError):
++                await reader
++
+     async def _read_messages(self, websocket: aiohttp.ClientWebSocketResponse) -> None:
+         """Read and retain WebSocket events until disconnected or rotated."""
+         async for msg in websocket:

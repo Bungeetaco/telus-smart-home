@@ -5779,7 +5779,47 @@ async def test_the_kick_is_off_by_default_and_its_failure_is_recorded():
     print("  ok  kick: off by default; a failing kick is recorded and the loop goes on")
 
 
+async def test_a_declined_stream_is_reported_once_in_words_without_a_traceback():
+    """Backlog E100. When Alarm.com answers without a usable stream the loop
+    keeps retrying on its ordinary backoff, says so once with the provider's
+    reason, and logs no traceback: the old path put an InvalidURI stack in the
+    log on every 30 s retry."""
+    from bridge.telus_rest import VideoSourceUnavailable
+
+    async def declined(index):
+        raise VideoSourceUnavailable(2, ["janusGatewayUrl"])
+
+    records = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    with scenario([Plan()], SESSION_WEDGE_TIMEOUT_S=999) as ctx, capture_logs(level=logging.DEBUG):
+        handler = Collect()
+        logging.getLogger("bridge.camera_session").addHandler(handler)
+        try:
+            ctx.gvs_hook = declined
+            start(ctx)
+            await run_until(ctx, lambda x: len(x.gvs_calls) >= 4, timeout=5.0, why="four declined attempts")
+            state = dict(ctx.state)
+            await stop(ctx)
+        finally:
+            logging.getLogger("bridge.camera_session").removeHandler(handler)
+
+    assert state.get("state") == "reconnecting", state
+    assert state.get("last_error", "").startswith(
+        "Alarm.com offered no live stream: device not connected (errorEnum 2)"), state
+    assert state.get("consecutive_failures", 0) >= 3, state
+    said = [r for r in records if "offered no live stream" in r.getMessage()]
+    assert [r.levelno for r in said][:3] == [logging.WARNING, logging.DEBUG, logging.DEBUG], (
+        [logging.getLevelName(r.levelno) for r in said])
+    assert not [r for r in records if r.exc_info], "a declined stream logged a traceback"
+    assert not ctx.sessions, "a session was opened without a gateway"
+
+
 TESTS = [
+    test_a_declined_stream_is_reported_once_in_words_without_a_traceback,
     test_a_long_no_media_run_with_a_healthy_peer_reads_no_media_and_kicks_once,
     test_no_media_needs_a_healthy_peer_and_the_signature,
     test_the_kick_is_off_by_default_and_its_failure_is_recorded,

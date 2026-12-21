@@ -4,7 +4,7 @@
     "LICENSE-APACHE-2.0": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "LICENSE-HA-ADC": "ec7d47c91d382ef5f6b1c74c359eaa7ef7e7f8ce2508851fb750c6693ce319db",
     "LICENSE-MIT": "97659c2474f59c1616be4380f1738de525865323fd0c28a07c728d141d43d346",
-    "VENDORED.md": "7bf8186fe9318bd2ceb3c6151956d2ab6d1fbe041d323140d4adfc30c96da09e",
+    "VENDORED.md": "d2547eeeb86dd6d03c9b537c5aaae6d31141d8e22770756177953b2bd8e99061",
     "__init__.py": "c168220ea277b3376aa055a881288f724332cfe0f61b0528067529a1d648b1e6",
     "_telus_pyalarmdotcomajax/LICENSE-upstream": "97659c2474f59c1616be4380f1738de525865323fd0c28a07c728d141d43d346",
     "_telus_pyalarmdotcomajax/__init__.py": "7d3610d8c37d2f0b61f221c9ca80581f6eea27b481cbbfa4773907cfa58d50db",
@@ -64,7 +64,7 @@
     "_telus_pyalarmdotcomajax/py.typed": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "_telus_pyalarmdotcomajax/util.py": "eb35c27b28ca8b3d3aea9cd7da627234a3fdd4bcaa92356459d209da0b887059",
     "_telus_pyalarmdotcomajax/websocket/__init__.py": "b1d915864989e914f122b7480bbd2b807da6f8e86eabe9c4059bcb25ef7be240",
-    "_telus_pyalarmdotcomajax/websocket/client.py": "33d22f8f57387350e3c14690e3df4eb58dd46f8f446440b12e84ff22437a153c",
+    "_telus_pyalarmdotcomajax/websocket/client.py": "729d576fa3b7bbb8c8b90c9eb4bf30a28d8a5e72a7710267059fc62959540188",
     "_telus_pyalarmdotcomajax/websocket/messages.py": "47d943a17da6b6a8e1783860ce5b47939a28a93f62301e286dcf952adad074fd",
     "access_service.py": "33c74894f441804230a8b2e26ef9e9823f27aae1119152712d89f3d6bfbbce8d",
     "activity_history.py": "56a6e11206f9830a0d6ffcc797af83230da954aba3c7f702609da21b799aab62",
@@ -101,7 +101,8 @@
   },
   "patches": {
     "01-telus-signin-classification.patch": "5b54f533b2f0423e0b8dab0c8c4a321b351d4f3bd68415285f4ec76de432ef28",
-    "02-websocket-reconnect-floor.patch": "58468cfdd5c344cb2f6496845db9b0208e52f1f18d4f03b8e0f62b3ddba07c3d"
+    "02-websocket-reconnect-floor.patch": "58468cfdd5c344cb2f6496845db9b0208e52f1f18d4f03b8e0f62b3ddba07c3d",
+    "03-websocket-replace-before-close.patch": "7a74d4504ce6589b719213049ab4d62d19940acf894c3c51cb59c652f3ed053a"
   },
   "requirements": [
     "beautifulsoup4>=4.10.0",

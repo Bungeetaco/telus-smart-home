@@ -77,7 +77,13 @@ for cid,c in sorted(cams.items()):
     # Audio was asked for on this camera but the counter has not moved.
     if c.get("audio_consumed") and daud==0: bad.append("%s:audio-not-advancing"%short)
 talk=d.get("talk") or {}
-if talk.get("failed"): bad.append("talk_failed=%s(%s)"%(talk["failed"],talk.get("last_failure_reason")))
+# The failed counter is cumulative for the life of the bridge process, so only
+# failures NEW since the previous sample count; a lower value is a restart.
+tfail=talk.get("failed") or 0
+ptalk=(prev.get("_talk") or {}).get("failed")
+tnew = tfail-ptalk if ptalk is not None and tfail>=ptalk else tfail
+cur["_talk"]={"failed":tfail}
+if tnew: bad.append("talk_failed=+%s(total %s, %s)"%(tnew,tfail,talk.get("last_failure_reason")))
 try: json.dump(cur,open(state_path,"w"))
 except Exception: pass
 head = "FAIL "+",".join(bad) if bad else "ok"

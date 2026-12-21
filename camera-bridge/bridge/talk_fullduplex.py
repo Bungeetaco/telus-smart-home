@@ -547,8 +547,8 @@ async def condition_audio(data: bytes, audio_filter: str | None = None) -> bytes
     bytes are returned untouched, without spawning ffmpeg); any string -> that
     chain. Output is WAV; the transports re-decode it anyway.
 
-    NOTE: the default chain is tuned for the ADC-VDB750's small speaker (see the
-    E20 backlog item) -- another device may want different cutoffs, which is what
+    NOTE: the default chain is tuned for the ADC-VDB750's small speaker
+    -- another device may want different cutoffs, which is what
     the per-request override is for.
     """
     af = c.TALK_AUDIO_FILTER if audio_filter is None else audio_filter

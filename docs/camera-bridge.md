@@ -809,8 +809,8 @@ then resumed (`CALL_PAUSE_VIDEO_DURING_CALL`) so the device's encoder serves
 the call, and `CALL_DEBUG_CAPTURE_DIR` can record all three streams for
 analysis. One call at a time; either half ending ends the other. Started
 with `POST /control/call/doorbell`, stopped with `/control/call/stop`.
-(The feature is currently shelved with one open defect; backlog E99 carries
-the live-round evidence and the resume point.)
+(The feature is shelved: a full live call was never validated and the ring
+trigger was not built. Backlog E99 carries the live-round evidence.)
 
 The feature's credentials and gate are Home-Assistant-managed exactly like the
 TELUS credentials: the options flow writes `call_settings.json` to the shared

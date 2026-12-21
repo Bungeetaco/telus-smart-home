@@ -151,7 +151,7 @@ verdict on the credentials (`400`/`401`/`403`/`423` there mean a wrong password
 or a locked account); a refusal at the session check or a landing anywhere but
 the dashboard arrives after the password was accepted and is reported as an
 unexpected response, which Home Assistant retries, and `429`/`5xx` anywhere as
-service unavailable. That classification is one of the two patches this project
+service unavailable. That classification is one of the three patches this project
 keeps on the vendored library (see [ha-integration.md](ha-integration.md)).
 This sign-in sequence is verified against a live account, as is the bridge's
 own sequence described above.
@@ -209,8 +209,11 @@ bridge parses:
 - `iceServers`: a **JSON string** (parse it) of STUN/TURN servers.
 
 `errorEnum` is the provider's reason when it does not offer a stream. The
-bridge does not read it (backlog E115). The values below are **not captured on
-this account**: they are the parent integration's reading of the web client's
+bridge logs it on every session start, and when the document comes back
+without `proxyUrl`, `janusGatewayUrl` or `janusToken` the session fails with
+`Alarm.com offered no live stream: <reason> (errorEnum <n>); missing <names>`,
+which is what the camera's `last_error` then carries. The values below are
+**not captured on this account**: they are the parent integration's reading of the web client's
 `VideoSourceError` definitions, and the provider may add codes. `0` or a
 missing value means no error was stated.
 

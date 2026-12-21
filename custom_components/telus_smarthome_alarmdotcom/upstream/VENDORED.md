@@ -27,6 +27,7 @@ The script renames the embedded library from `_pyalarmdotcomajax` to
 
 - `tools/upstream_patches/01-telus-signin-classification.patch`
 - `tools/upstream_patches/02-websocket-reconnect-floor.patch`
+- `tools/upstream_patches/03-websocket-replace-before-close.patch`
 
 Files that differ from the parent's (each Python file among them starts with a
 one-line notice saying so):

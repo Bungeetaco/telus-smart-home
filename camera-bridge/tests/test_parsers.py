@@ -400,6 +400,69 @@ def test_ice_servers_survive_a_null_field():
           "without raising (E89)")
 
 
+class _FakeTelus:
+    """Answers one GET with a canned videoSource document."""
+
+    api_headers = {}
+
+    def __init__(self, attrs):
+        self._attrs = attrs
+        self.session = self
+
+    def get(self, url, headers=None):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    def raise_for_status(self):
+        return None
+
+    async def json(self):
+        return {"data": {"attributes": self._attrs}}
+
+
+def test_video_source_says_why_no_stream_was_offered():
+    """Backlog E100 and E115. A document with no gateway used to reach
+    `websockets.connect(None)` and fail with an InvalidURI traceback on every
+    retry, and the provider's own `errorEnum` beside it was never read."""
+    import asyncio
+
+    usable = {"proxyUrl": "rtsp://relay.example.invalid/x", "janusGatewayUrl": "wss://janus.example.invalid",
+              "janusToken": "t", "iceServers": None}
+
+    def fetch(attrs):
+        return asyncio.run(telus_rest.get_video_source(_FakeTelus(attrs), "cam-test"))
+
+    assert fetch({**usable, "errorEnum": 0})["error_code"] == 0
+    assert fetch(usable)["error_code"] == 0, "a missing errorEnum is no error"
+    assert fetch({**usable, "errorEnum": "5"})["error_code"] == 5, "a code beside a usable stream is carried"
+    assert fetch({**usable, "errorEnum": "junk"})["error_code"] == 0
+
+    for attrs, code, words in (
+        ({**usable, "janusGatewayUrl": None, "errorEnum": 2}, 2, "device not connected (errorEnum 2)"),
+        ({**usable, "janusGatewayUrl": "", "errorEnum": 99}, 99, "unrecognised reason (errorEnum 99)"),
+        ({**usable, "janusGatewayUrl": None}, 0, "no reason given"),
+    ):
+        try:
+            fetch(attrs)
+        except telus_rest.VideoSourceUnavailable as exc:
+            assert exc.code == code, (attrs, exc.code)
+            assert words in str(exc) and "janusGatewayUrl" in str(exc), str(exc)
+        else:
+            raise AssertionError(f"a document without a gateway was accepted: {attrs}")
+    try:
+        fetch({"iceServers": None})
+    except telus_rest.VideoSourceUnavailable as exc:
+        assert exc.missing == ["proxyUrl", "janusGatewayUrl", "janusToken"], exc.missing
+    else:
+        raise AssertionError("an empty document was accepted")
+    print("  ok  a videoSource without a gateway fails in words with the provider's reason (E100, E115)")
+
+
 def main():
     failures = 0
     for test in (test_doorbell_parser, test_doorbell_parser_edge_cases,
@@ -408,7 +471,8 @@ def main():
                  test_action_acks, test_defusedxml_is_a_hard_import,
                  test_sdp_media_summary,
                  test_retry_after, test_session_deadline,
-                 test_ice_servers_survive_a_null_field):
+                 test_ice_servers_survive_a_null_field,
+                 test_video_source_says_why_no_stream_was_offered):
         try:
             test()
         except AssertionError as exc:

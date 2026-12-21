@@ -26,8 +26,66 @@ async def list_cameras(telus) -> list[dict]:
     return cams
 
 
+# What the provider's `errorEnum` says, from the web client's own
+# VideoSourceError definitions as the parent integration reads them
+# (docs/alarm-com-api.md, section 1.4.1). Not a capture from this account, and
+# the provider may add codes: an unknown one is reported by number.
+VIDEO_SOURCE_ERRORS = {
+    1: "device not found",
+    2: "device not connected",
+    3: "live stream connection failed",
+    4: "stream disconnected",
+    5: "live stream timeout",
+    6: "no permissions",
+    14: "stream not available",
+    17: "WebRTC ICE negotiation failed",
+    19: "autoplay failed",
+    20: "STUN reconnection failed",
+    24: "data usage critical",
+}
+
+
+def video_source_error_code(raw) -> int:
+    """The `errorEnum` attribute as a number; 0 when absent, null or unreadable."""
+    try:
+        return int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def video_source_error_label(code: int) -> str:
+    """Words for an `errorEnum` value, for logs and the camera's status."""
+    if not code:
+        return "no reason given"
+    return f"{VIDEO_SOURCE_ERRORS.get(code, 'unrecognised reason')} (errorEnum {code})"
+
+
+class VideoSourceUnavailable(RuntimeError):
+    """Alarm.com answered the live-video request without a usable stream.
+
+    Seen live as `janusGatewayUrl: None` on one camera while its sibling
+    streamed normally. It is the provider declining, not a fault here, so the
+    camera loop reports it in words and without a traceback; `code` is the
+    provider's `errorEnum` (0 when it gave none) and `missing` names the
+    attributes that were absent.
+    """
+
+    def __init__(self, code: int, missing: list) -> None:
+        self.code = code
+        self.missing = list(missing)
+        super().__init__(
+            f"Alarm.com offered no live stream: {video_source_error_label(code)}; "
+            f"missing {', '.join(self.missing)}")
+
+
 async def get_video_source(telus, camera_id: str) -> dict:
-    """Returns proxyUrl / janusGatewayUrl / janusToken / iceServers (parsed) for one camera."""
+    """Returns proxyUrl / janusGatewayUrl / janusToken / iceServers (parsed) for one camera.
+
+    Raises VideoSourceUnavailable when the document lacks any of the three the
+    session cannot start without. `error_code` is the provider's `errorEnum`,
+    which can in principle be non-zero beside a usable stream; it is logged on
+    every session start either way.
+    """
     url = f"{c.TELUS_BASE}web/api/video/videoSources/liveVideoHighestResSources/{camera_id}"
     async with telus.session.get(url, headers=telus.api_headers) as resp:
         resp.raise_for_status()
@@ -39,14 +97,20 @@ async def get_video_source(telus, camera_id: str) -> dict:
     # credentials, none of which may ever reach a log. The two exceptions are a
     # bool and a presence test, both safe by construction. One line per session
     # start (~1 per SESSION_MAX_LIFETIME_S per camera).
-    log.info("%s: videoSource attributes=%s supportsAudio=%r audioUpStreamUrl=%s",
+    error_code = video_source_error_code(attrs.get("errorEnum"))
+    log.info("%s: videoSource attributes=%s supportsAudio=%r audioUpStreamUrl=%s errorEnum=%s",
              camera_id, sorted(attrs), attrs.get("supportsAudio"),
-             "present" if attrs.get("audioUpStreamUrl") is not None else "absent")
+             "present" if attrs.get("audioUpStreamUrl") is not None else "absent",
+             error_code)
+    missing = [name for name in ("proxyUrl", "janusGatewayUrl", "janusToken") if not attrs.get(name)]
+    if missing:
+        raise VideoSourceUnavailable(error_code, missing)
     return {
         "proxy_url": attrs["proxyUrl"],
         "janus_gateway_url": attrs["janusGatewayUrl"],
         "janus_token": attrs["janusToken"],
         "ice_servers": _parse_ice_servers(camera_id, attrs.get("iceServers")),
+        "error_code": error_code,
     }
 
 

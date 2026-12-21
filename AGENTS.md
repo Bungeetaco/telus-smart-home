@@ -122,7 +122,7 @@ They communicate over a loopback control endpoint (`http://127.0.0.1:8199`) and 
 ## Operational cautions (this talks to a LIVE account)
 
 - **Rate limits can lock the account.** Alarm.com's limits are undocumented; a stampede of logins or polls can trigger `429` and, worse, an account lock. Honor `Retry-After`, never tight-retry against the edge, and don't lower poll intervals casually. The code already funnels 429s into a backoff; preserve that. The edge also blocks with **403s that look like an expired cookie while the login still succeeds** (backlog E104): every bridge website call goes through `cloud_hold.call_with_relogin`, which holds all of them after a 403 that survives a fresh login -- route any new website call through it, never through a bare re-login-and-retry, and never add a poll that bypasses the integration's `RateLimitHoldMixin`.
-- **The push websocket drops ~every 6 minutes.** That's a server-side token lifetime, not a bug or an idle timeout. The reconnect/keepalive logic is the vendored library's and is intentional; don't "fix" it by mirroring a browser's websocket URL params (tested, rejected by the server). A connection that is accepted and closed at once is retried with a growing wait (`tools/upstream_patches/02-websocket-reconnect-floor.patch`); do not drop that patch on a sync.
+- **The push websocket drops ~every 6 minutes.** That's a server-side token lifetime, not a bug or an idle timeout. The reconnect/keepalive logic is the vendored library's and is intentional; don't "fix" it by mirroring a browser's websocket URL params (tested, rejected by the server). A connection that is accepted and closed at once is retried with a growing wait (`tools/upstream_patches/02-websocket-reconnect-floor.patch`), and the planned replacement opens the new connection before closing the old one (`03-websocket-replace-before-close.patch`), because about four handshakes in ten hang on this endpoint; do not drop either patch on a sync.
 - **Session rotation is load-bearing.** The bridge proactively rotates each camera's video session (~165s) ahead of the server's forced close, with several redundant safety nets and a disk-persisted restart guard (`restart_guard.py`). Read `camera_session.py` and its comments fully before touching it: the comments document previously-shipped bugs and why the current logic looks the way it does. `camera-bridge/tests/test_camera_session.py` turns those comments into assertions; run it after any change there.
 - **Talkdown opens a real device audio session** and is enabled by default (`TALKDOWN_ENABLED`). It only plays what a caller explicitly asks it to, but firing it makes real audio come out of a doorbell in someone's home -- don't trigger it casually while testing. It's device-specific (confirmed on the ADC-VDB750).
 - **Prompt the operator before any test that needs them physically present or acting in the real world** -- placing a bridged call to their phone, making the doorbell speak, anything with a real-world effect they must be there to observe or respond to. Ask immediately before the triggering action and wait for a fresh go-ahead FOR THAT EVENT. A prior "go ahead" for one such test is not consent for the next, and the operator being mid-conversation is not readiness. Setup, deploy and reading metrics need no prompt; only the moment that rings their phone or opens a speaker does.
@@ -284,6 +284,11 @@ have prevented it:
   have been silently deleted that way and the loss went unnoticed for several
   commits. Use exact-string edits, and verify the entry count before and after
   (`grep -cE '^- \*\*E[0-9]+ ' docs/backlog.md`).
+- **An entry that cannot be done from this repository, or is not worth doing,
+  is not left open.** It is closed with the reason when it carries a finding
+  and removed when it does not; the backlog's own header says the same. A
+  removal is the one edit that lowers the entry count, and the commit message
+  names every id removed.
 - A correction to a previous session's wrong claim gets the same treatment as
   any other change: every doc it touches, in the same commit.
 

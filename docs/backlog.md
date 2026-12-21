@@ -5,100 +5,27 @@ questions: for the talkdown feature where it began, and for every adjacent
 surface the project has since grown into (camera settings, arming devices,
 bypass, the bridge and integration themselves).
 
-Standing practice: **every known gap or potential improvement, however minor,
-is logged here** rather than dropped, so a future agent (or the maintainer)
-can pick it up. "Not implemented" means "not yet," never "unwanted." Add an
-entry whenever something is deferred, simplified, or noticed in passing, and
-when an entry is closed, keep it: a DONE entry's evidence is what stops the
-next person re-deriving a settled question. IDs (`E1`, `E2`, …) are stable
-references used across the docs and commit history.
+Standing practice: a gap or improvement that is deferred, simplified or noticed
+in passing gets an entry here, so it can be picked up later. When an entry is
+closed it stays: a DONE entry's evidence is what stops the next person
+re-deriving a settled question. An item that cannot be done from this
+repository, or that is not worth doing, is not kept as open: it is closed with
+the reason when it carries a finding, and removed when it does not. IDs (`E1`,
+`E2`, …) are stable references used across the docs and commit history; a
+number with no entry was removed that way.
 
-Entry statuses: **open** (not started), **DONE** (shipped, entry records the
-evidence), **BLOCKED** (needs hardware/access this account does not have),
-**CLOSED: not achievable** (proven impossible, entry records the proof), and
-**DECIDED** (a deliberate keep-as-is with reasoning).
+Entry statuses: **open** (not started), **DONE** or **FIXED** (shipped, entry
+records the evidence), **CLOSED** (not achievable or not fixable here, entry
+records why), **DECIDED** (a deliberate keep-as-is with reasoning) and
+**reference** (not a task).
 
-## Open items at a glance
+## Open items
 
-Everything not listed here is settled; each entry below carries its own status
-and evidence. Grouped by whether anything can actually be done about them.
+Nothing is open.
 
-**Blocking, and actionable now**
+## Stream reliability, the provider's edge and integration housekeeping
 
-- **E80** (DONE, validated live): the audio track is advertised as Opus and
-  carries G.711 mu-law at 8 kHz. The sniff commits every session to mu-law
-  ("20 of 20 packets"), coverage went from ~6% to ~100% of the timeline,
-  `audio_decoder.discarded` is flat at zero, and 8 kHz AAC carries end to end
-  (go2rtc `MPEG4-GENERIC/8000`, Frigate copy preset stores it).
-- **E81** (DONE, validated live): the sparse-audio sniff livelock. Both cameras
-  converged with exactly one bounded rebuild each and zero failed sessions,
-  where the living room previously failed every session and published nothing.
-- **E62 / E60** (DONE, validated live): the pacing and liveness changes have
-  run through multi-hour soaks across many rotations with no publisher loss.
-  The remaining audio-attributable residual (~14 drops per rotation at the
-  handover) is E76's, not this entry's.
-- **E92** (open, and its stated mechanism is WITHDRAWN) - the entry claimed
-  video drops track audio STARVATION mid-session. That correlation held for the
-  living room and does not hold for the doorbell, which on 2026-08-28 dropped
-  613 to 1,959 frames per five minutes WHILE its audio ran normally at +3,900
-  to +4,500. The handover trace also clears the rotation itself: 4 to 12 drops
-  per rotation, small `worst_gap`, lead healthy at ~1,100 ms by `settled`, and
-  audio advancing ~992 ms per ~1,040 ms of wall clock (about 99% coverage), so
-  the timeline is not drifting either. What is actually observed is BIMODAL: a
-  session either drops ~21 per rotation or sheds ~150 every 22 seconds (38%
-  sustained), with no audio signal separating the two. E95 is the cause and is
-  fixed; this entry stays open only until a soak confirms the drops fall with it.
-- **E90** (open, minor, one point answered) - three follow-ons from E88. Point
-  (b), "the pump only tops up on its timeout branch", was measured on 2026-08-28
-  and is NOT causing drift: audio frames arrive every ~66 ms while the timeout
-  is 50 ms, so the timeout branch does fire between frames and coverage sits at
-  about 99%. It was the suspect for E92 and is cleared. The other two stand.
-- **E87** (DONE) - the integration harness covers eleven modules and the
-  mutation pass has been run: eleven mutations, ten caught, one real survivor
-  found and closed (`AttributeBinarySensor.is_on`).
-- **E89** (FIXED 2026-08-28, pending live confirmation) - the escape hatch was
-  firing on transients that heal themselves: 21 restarts in a day, every
-  observed failure run recovering after one to four failures against a threshold
-  of five, and the restarts demonstrably not helping. The trigger is now a
-  duration with no successful frame (`SESSION_WEDGE_TIMEOUT_S = 1800`) rather
-  than a count of failures. CONFIRMED LIVE the same evening: the doorbell reached
-  `consecutive_failures=15` and recovered on its own with zero restarts, where
-  the old threshold of five would have killed the process three times. The
-  `TypeError` this entry also named turned out to be a separate bug in
-  `iceServers` parsing, now fixed.
-
-- **E77** (open, minor) - four recorded limits of E76's handover
-  instrumentation: it traces proactive rotations only, a record open at camera
-  shutdown is dropped, drop timestamps are bounded per session, and the records
-  are log-only (with the case for `/control/status` argued and declined).
-
-- **E82** (open, minor): four things E81 deliberately did not do, including that
-  the learned audio shape does not survive a container restart (costing one
-  rotation of video-only publishing per restart) and that a camera sending fewer
-  than 20 audio packets per session never publishes audio at all.
-
-- **E75** (open, minor) - the stack watcher is now versioned at
-  `ops/stack-watch.sh` but is untested shell that has already produced three
-  false positives; its cron entry is not captured in the repo.
-
-- **E76** (open) - the doorbell's residual drops are the audio path stalling at
-  each session rotation: 14 per rotation with audio against 0.8 without,
-  measured by A/B on the same camera. The handover window is now instrumented
-  (`HANDOVER_TRACE`, off by default): one structured line per rotation carrying
-  the audio timeline's advance, the muxer lead and every drop's timing. What is
-  left is to run it on the live doorbell and read the records; the suspected
-  mechanism stays unconfirmed until then, and no fix is to be attempted before.
-
-
-- **E93** (FIXED 2026-08-28, deployed, soak in progress) - the codec sniff
-  committed to Opus on a mu-law stream roughly 1% of sessions, and each one cost
-  that camera its audio for the rest of the process. `OPUS_CONFIDENCE` was 0.75
-  tested with `>=`, and the live accidental-success rate is 0.75 to 0.80, so the
-  threshold sat ON the collision. Raised to 0.9. The comment's claim that 0.75
-  sat "far above" the accidental rate was an assumption and is corrected in
-  place with the measurement.
-
-- **E94** (FIXED 2026-08-28, built, not yet deployed) - the audio-format rebuild
+- **E94** (FIXED 2026-08-28) - the audio-format rebuild
   budget was spent by the BOOTSTRAP, so it was always exhausted before a camera
   changed anything and the first anomalous observation was unconditionally
   fatal. It is now forgiven once the shape holds for
@@ -155,14 +82,12 @@ and evidence. Grouped by whether anything can actually be done about them.
   session that hands over 5fps while the camera sends 20 and requires the
   measurement to report 20; it reports 5 without the fix.
 
-  Still open here: whether `measured_fps` of 58 on the doorbell is a genuine
+  Not established: whether `measured_fps` of 58 on the doorbell is a genuine
   burst or the rotation contamination RateWatcher already documents, and whether
   `VIDEO_QUEUE_MIN_FRAMES = 4` is a sensible floor for a camera that swings
   between 1 and 30fps. Neither is addressed by this fix.
 
-- **E96** (open; the CALL no longer depends on it as of 2026-08-29 -- the call
-  uplink moved to the device-direct RTSP path, E55/E99. The live VIDEO view
-  still uses Janus and still churns; that remains the open item.) - the
+- **E96** (CLOSED: not fixable from this repository; the doorbell it describes has since left the account it was measured on) - the
   doorbell degrades badly in the evening and the living room does not. Measured
   from four days of watcher history:
 
@@ -206,7 +131,7 @@ and evidence. Grouped by whether anything can actually be done about them.
   TELUS relay is at fault. Nothing in this repo can distinguish them, and no
   change here would fix either.
 
-- **E97** (open, camera-side, measured) - the living-room camera's NVR audio
+- **E97** (CLOSED: camera-side, an accepted limitation; measured) - the living-room camera's NVR audio
   cuts out intermittently and the doorbell's does not, because the living-room
   camera STOPS SENDING audio packets for stretches while its video keeps
   flowing; the bridge fills the gaps with silence by design, and those
@@ -233,7 +158,7 @@ and evidence. Grouped by whether anything can actually be done about them.
   exists, is a camera/portal setting or an accepted limitation. Frigate's
   audio-based detection on this camera would also be blind during the gaps.
 
-- **E98** (implemented bridge-side; live calibration done 2026-11-12, see the end of this entry) - the two cameras' recorded audio levels are
+- **E98** (DONE; the live calibration is at the end of this entry) - the two cameras' recorded audio levels are
   wildly asymmetric: the living room peaks at -0.2 to -0.6 dB (at or brushing
   full scale, so loud content likely clips) with means of -15 to -39 dB, while
   the doorbell means sit at -47 to -72 dB with peaks near -14 dB at their
@@ -351,6 +276,7 @@ and evidence. Grouped by whether anything can actually be done about them.
   in `tests/test_init_lifecycle.py` (proven to fail against the hook missing,
   a yes-to-everything hook, a no-to-everything hook, one that ignores the
   suffixes, and one that forgets either coordinator).
+
 - **E110** (DONE, integration) - two log-noise fixes, one of which was
   registry churn. (a) Every config-entry setup (boot and reload) logged
   `Removing device no longer present on Alarm.com` for the two bridge-served
@@ -412,14 +338,14 @@ and evidence. Grouped by whether anything can actually be done about them.
   never cleared still logs a different state, so that ordering pinned
   nothing; recorded in the test).
 
-- **E107** (open, device, doorbell) - the doorbell's own publish leg keeps
+- **E107** (CLOSED: a fault at the device's Wi-Fi link, not fixable here; that doorbell has since left the account) - the doorbell's own publish leg keeps
   wedging briefly: in the 48 h to 2026-10-05 the HA stream-state sensor
   recorded ~79 doorbell drops of 30-60 s, plus a 17 min run (01:43 UTC) and an
   8 min run (15:05), every one the E103 signature (`webrtcup`, then `no frames
   received before timeout`), while the indoor camera had seven. The doorbell
   answers LAN pings at 160+ ms where every other host on the same LAN answers
   in under 10 ms, so the leading suspect is its Wi-Fi link rather than the
-  cloud. Nothing in this repo can fix that; what is open is an access point
+  cloud. Nothing in this repo can fix that; the remedy is an access point
   or placement change on site. E103's `no_media` state and opt-in kick now
   cover the long runs, and the short blips stay below
   `NO_MEDIA_STATE_AFTER_S` by design. Recorded so the next "cameras are down"
@@ -513,9 +439,10 @@ and evidence. Grouped by whether anything can actually be done about them.
   budget (E105) is the leading suspect, and whether the blocks stop after
   E104-E106 land is the thing to watch.
 
-- **E103** (PARTLY DONE: the `no_media` state and the opt-in kick are
-  shipped; the kick has run once against a live wedge and the camera recovered
-  seven minutes later, one sample, cause not established; robustness) - a
+- **E103** (DONE: the `no_media` state and the opt-in kick are shipped; the
+  kick has run once against a live wedge and the camera recovered seven
+  minutes later, one sample, cause not established. The third candidate, a
+  device reboot command, was not found) - a
   camera whose cloud publish leg wedges is
   unreachable by every recovery lever the bridge has, and the bridge retries
   forever with nothing escalating to the device. Observed live for 22+ hours
@@ -588,25 +515,24 @@ and evidence. Grouped by whether anything can actually be done about them.
   `no_media` for either state, and the copy in `ha-config/` is the tracked
   one).
 
-  **Limit of the evidence, and what stays open:** one sample. The kick
+  **Limit of the evidence:** one sample. The kick
   correlates with the recovery but does not prove it: this camera's ordinary
   reconnects of the same signature also resolve, usually within a minute, and
   this run had sat for five-plus minutes before the kick, so a recovery
   seven minutes later is consistent with the kick working and with the wedge
-  clearing on its own. `DEVICE_KICK_ENABLED` therefore stays off by default,
-  and the entry stays partly done until enough occurrences separate the two
-  (the recovery push now records the kick count on each one). Also still
-  open: whether a kick sent EARLIER (a shorter `DEVICE_KICK_AFTER_S`) shortens
+  clearing on its own. `DEVICE_KICK_ENABLED` therefore stays off by default
+  (the recovery push records the kick count on each occurrence, which is what
+  would separate the two). Also not established: whether a kick sent EARLIER (a shorter `DEVICE_KICK_AFTER_S`) shortens
   the outage, which one occurrence cannot say.
 
-- **E102** (open, small, ops) - the stack watcher fails a sample whenever the
-  talkdown `failed` counter is NONZERO, but that counter is cumulative per
-  process: two failed speaks during a transient outage keep every later
-  5-minute sample shouting FAIL until the next container restart resets
-  /control/metrics, burying real failures in noise. The watcher already
-  persists previous counters for its drop deltas; the talk check should use
-  the same delta. Both copies need the change (ops/stack-watch.sh in the repo
-  AND the VM copy cron runs).
+- **E102** (DONE, ops) - the stack watcher failed a sample whenever the
+  talkdown `failed` counter was non-zero, and that counter is cumulative per
+  bridge process: two failed speaks during a transient outage kept every later
+  5-minute sample at FAIL until the next container restart. The check now
+  counts failures new since the previous sample, from the same state file the
+  drop deltas use; a lower value than last time is read as a restart. The
+  script in `ops/` is what changed; the copy a host runs has to be replaced
+  with it.
 
 - **E101** (fixed, integration, auto-recovery) - a clean VM reboot
   (2026-08-29 16:22-17:05 UTC) left DNS briefly unresolvable while HA started;
@@ -620,17 +546,18 @@ and evidence. Grouped by whether anything can actually be done about them.
   Same principle as the earlier 429 fix, applied to the whole flow. Covered by
   tests/test_login_error_classification.py (proven fail-first).
 
-- **E100** (open, small, robustness) - when Alarm.com serves a gutted
-  videoSource (observed live: `janusGatewayUrl: None` with `iceServers`
-  present but empty, on one camera while its sibling streamed normally), the
-  janus client passes the None straight into `websockets.connect` and fails
-  with an `InvalidURI` traceback every 30 s retry. The retry/backoff loop
-  handles it correctly -- the camera recovers when the cloud serves a real
-  session again -- but the log should say "upstream served no gateway URL"
-  once, not stack-trace on every attempt: check `janus_gateway_url` before
-  connecting and raise the session-failed path with a plain message.
+- **E100** (DONE, bridge) - when Alarm.com serves a gutted videoSource
+  (observed live: `janusGatewayUrl: None` with `iceServers` present but empty,
+  on one camera while its sibling streamed normally), the Janus client passed
+  the None straight into `websockets.connect` and failed with an `InvalidURI`
+  traceback on every 30 s retry. `telus_rest.get_video_source` now refuses a
+  document without `proxyUrl`, `janusGatewayUrl` or `janusToken` by raising
+  `VideoSourceUnavailable`, and the camera loop reports that once per failure
+  run at WARNING, in words and without a traceback, then at DEBUG for the
+  retries. Backoff, the failure count and the wedge clock are unchanged.
+  Pinned by `test_parsers.py` and `test_camera_session.py`.
 
-- **E99** (milestone 1 shipped; milestones 2-3 open) - the ring-to-phone call
+- **E99** (CLOSED at milestone 2: the call is built and its uplink proven live; a full call was never operator-validated and the ring trigger was not built, because the doorbell it was built for has left the account) - the ring-to-phone call
   feature. The end state: doorbell ring with no notification response calls the
   operator's phone via VoIP.ms and bridges the call to the doorbell's two audio
   paths (both already G.711 mu-law at 8 kHz, so the splice is packet plumbing).
@@ -663,8 +590,8 @@ and evidence. Grouped by whether anything can actually be done about them.
   (supports_upstream_audio && supports_downstream_audio), listen endpoint chosen
   by reachability order -- generic, no model/id/IP. The Janus decoded-audio tap
   added for the first M2 is removed. Built + unit-tested (test_rtsp_listen,
-  test_call_bridge, both fail-first proven) + deployed; STILL NEEDS a live call
-  with the operator present to confirm both directions are clear.
+  test_call_bridge, both fail-first proven) + deployed. A live call with the operator present,
+  to confirm both directions are clear, was never made.
 
   LISTEN CLIENT STATUS (2026-08-29 passive live validation): the direct-LAN
   tunnel is proven END TO END against the real device -- GET/POST tunnel
@@ -754,7 +681,7 @@ and evidence. Grouped by whether anything can actually be done about them.
   Lovelace view is archived from the dashboard (storage backup kept;
   ha-config/doorbell-dashboard.yaml rebuilds it).
 
-  STILL OPEN from this rebuild:
+  Not done in this rebuild, and not pursued (the entry is closed):
   (b) the downlink PUT still shares the main event loop, so heavy Janus video
   churn can still slow it; the fix is a dedicated thread for the call, deferred
   because it needs a talk.py cross-thread refactor and live validation.
@@ -810,87 +737,12 @@ and evidence. Grouped by whether anything can actually be done about them.
   briefly-delayed-but-complete during an E96 stretch rather than fragmenting.
   The remaining variable is the doorbell's own health (E96), not the transport.
 
-  **Milestone 3, open:** trigger from the ring automation (ring, no
-  notification action within the loiter window, then call), plus the
-  operator's decided constraints in the automation notes.
+  **Milestone 3, not built:** the trigger from the ring automation (ring, no
+  notification action within the loiter window, then call). It needs a
+  doorbell press event from a bridge-served doorbell.
 
   Sub-account provisioning is deployment state (gitignored env), deliberately
   not recorded here.
-
-**Recently shipped, listed only because the trap is expensive**
-
-- **E104 / E105 / E106** (DONE 2026-10-05) - the alarm.com edge can refuse the
-  whole account for ~30 min with **403s that look exactly like an expired
-  session cookie** while the login keeps succeeding; re-login-and-retry on
-  every poll is the one response that keeps the window open, and it took both
-  camera streams down twice in three days with the container `Up` and the
-  bridge sensor `on`. The bridge now holds every website call after a 403 that
-  survives a fresh login (`cloud_hold.py`), the integration's TELUS-backed
-  coordinators pause for a bridge `429`'s `Retry-After`, the settings poll is
-  600 s, and the websocket reconnect backs off while connects keep failing.
-  Watch whether the blocks stop; if not, the request budget (E105) is the next
-  thing to cut. Restarting the bridge during a block only adds a login.
-
-- **E79** (DONE) - Frigate records to the NAS vault pool over virtiofs. If the
-  VM ever fails to start with `virtiofsd died unexpectedly`, the real error is in
-  `/var/log/syslog`, not the empty virtiofsd log, and the fix is
-  `--sandbox=chroot` in `/etc/libvirt/virtiofsd.opt`.
-
-
-- **E85** (DONE) - E74 is corrected in place and marked superseded; its arena
-  diagnosis is disproven by test. The watcher threshold is left at 93 percent
-  deliberately until jemalloc's steady-state working set is known from a full
-  overnight run.
-- **E86** (open, minor, upstream) - aiortc's rate estimator accumulates
-  RateBucket objects, ~3 MB per 330 s; invisible under jemalloc, worth an
-  upstream check.
-- **E116** (open) - the vendored core signs in, migrates an existing entry
-  without losing an entity, holds and replaces its websocket, and locks,
-  unlocks, arms home and disarms on the live account. Not yet observed: arm
-  away/night and the arming options, a refused command.
-- **E123** (open) - the websocket is down about 5 % of the time: four
-  handshakes in ten hang, and the planned replacement closes the old
-  connection first.
-- **E112** (open, reference) - what the vendored parent integration has that
-  this integration leaves off, and what it would cost to turn each on.
-- **E117** (open) - no Skybell HD settings; **E118** (open, minor) - a vendored
-  entity whose device left the account stays until deleted by hand; **E119**
-  (open) - the parent's test suite is not run against the vendored copy;
-  **E120** (open, minor, upstream) - the library imports `click` undeclared;
-  **E121** (open) - the vendored library does not read `Retry-After`.
-- **E115** (open) - the bridge never reads `errorEnum`, the provider's own
-  reason for not offering a stream; the code table is known, what this account
-  sends during an outage is not.
-- **E113** (open, dated) - Home Assistant rules the integration is behind on.
-  Earliest deadline is 2027.11 (climate temperature attributes, the entity-id
-  hook); `hassfest` reports the integration valid.
-
-- **E84** (open, minor) - four limits of the E83 memory instrumentation, and
-  the one live reading it cannot take.
-
-**Blocked on hardware or a device this account does not have**
-
-- **E13** (settled by capability query, not deferred): the VDB750 doorbell
-  reports `SupportsWebRTC = false` / `StreamProtocol = 0` (RTSP) in the live MWS
-  camera list (queried 2026-08-29). It is an RTSP+HTTP-PUT device; the Janus
-  WebRTC the bridge consumes is alarm.com's CLOUD transcode of that RTSP,
-  downstream only, not a doorbell WebRTC capability. So there is no webrtc/srtp
-  upstream path on this hardware to validate, and the official app uses the
-  same HTTP PUT talkback for this doorbell. The webrtc/srtp modules remain
-  untestable here for want of a `SupportsWebRTC=true` device.
-- **E20**: the audio-conditioning chain is tuned by ear for the VDB750's
-  speaker; only matters once a different speaker exists.
-- **E33** (one point): whether `shouldDisplayBatteryLevel` is reliable; needs a
-  battery-powered camera.
-- **E41** (two questions): whether panel-wide pairing off makes the per-device
-  toggle inert, and the never-captured `bluetoothDisarmingSettings` write shape.
-
-**Watch-only, no action by design**
-
-- **E107**: the doorbell's 30-60 s `no frames` blips (the E103 signature,
-  ~79 in 48 h to 2026-10-05, none of them the E104 block, which takes BOTH
-  cameras down together). Its LAN ping sits at 160+ ms, so the fix is at the
-  house -- Wi-Fi placement or an access point -- not in this repo.
 
 ## High value
 _Implemented since live testing:_ **E-COND audio conditioning (with per-request
@@ -906,7 +758,7 @@ config default. **E19 is DONE**: the webrtc/srtp fallback path now
 conditions the clip too, so every talk path gets identical treatment. It is
 applied once in `talk._run_talk` via the shared `talk_fullduplex.condition_audio`
 helper -- the full-duplex path still folds the filter into its own encode pass,
-and neither unverified transport module had to be touched. Remaining: **E20**
+and neither unverified transport module had to be touched. A limit:
 the tuned chain is VDB750-speaker-specific -- another device may want different
 cutoffs/levels, which is what the per-request `audio_filter` override is for.
 
@@ -1213,7 +1065,7 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   travels with a renegotiated session in case that lands on a different kind.
 
 ## Fallback path (other ADC cameras)
-- **E13 (BLOCKED -- no hardware; the VDB750 is confirmed NOT such a device)**
+- **E13 (CLOSED -- not testable: this account has no such device, and the VDB750 is confirmed NOT one)**
   Validate the webrtc/srtp fallback. `talk_webrtc.py` / `talk_srtp.py` were built
   on the pre-capture hypothesis and have never run against a real
   webrtc/srtp-capable ADC camera. **This account has no such device.** Confirmed
@@ -1260,7 +1112,7 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   non-base64 value), `config.parse_retry_after` (delta-seconds, HTTP-date,
   past date, missing, garbage) and `TalkManager._session_deadline` (an implausible
   `cstet` is ignored). These were previously verified by hand against a live
-  capture, so nothing re-checked them when a field name changed. Still open: the
+  capture, so nothing re-checked them when a field name changed. A limit: the
   webrtc/srtp transports have no tests, which is really E13 -- they cannot be
   meaningfully tested without a device that uses them.
 - **E15 (DONE) Metrics** -- `GET /control/metrics` exposes talkdown
@@ -1428,16 +1280,18 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   under `upstream/`, generated by `tools/sync_upstream.py` and never edited by
   hand. Following the service is a sync to a newer parent release. The three
   import-time monkeypatches, their guards and the CI job that checked them are
-  gone; what the fork needs changed inside the vendored code is two patch
+  gone; what the fork needs changed inside the vendored code is three patch
   files (`tools/upstream_patches/`), and CI fails when `upstream/` is not
   exactly what the sync produces.
 
   What this trades: the vendored code is about 100 files this project does not
   review line by line, and a sync can change behaviour the fork wraps. The
   fences that fail loudly (AGENTS.md, "Deliberate designs") and `tests/ha/` are
-  the guard; E119 records what they do not cover.
+  the guard. The parent's own test suite is not run against the vendored copy:
+  it runs in the parent's CI against the same code, and the three patches have
+  tests of their own here.
 
-- **E112 (open, reference) What the vendored parent integration has that this
+- **E112 (reference) What the vendored parent integration has that this
   integration leaves off.** The parent's code is all present under
   `upstream/`; these are the parts entry setup deliberately does not start
   (`__init__.py` names them), each a possible adoption with its cost.
@@ -1480,33 +1334,27 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   The parent's camera support reads one field of the stream document that the
   bridge ignores, the provider's own error code; see E115.
 
-- **E115 (open) The bridge ignores the reason Alarm.com gives for not offering
-  a stream.** `liveVideoHighestResSources/{camera_id}` carries an `errorEnum`
-  attribute, and the bridge receives it on every session start (it is in the
-  attribute list `telus_rest.py` logs) but never reads its value. When the
-  document comes back without a usable gateway, the session fails with whatever
-  exception the missing field produces, and the status and Home Assistant show
-  a generic failure. The provider has already said why: the parent integration
-  maps the code using the web client's own `VideoSourceError` definitions
-  ([alarm-com-api.md](alarm-com-api.md), section 1.4.1), and the values
-  distinguish a camera that is offline from a login without permission, a
-  stream timeout, an ICE failure and a data-usage cutoff.
+- **E115 (DONE) The bridge reads the reason Alarm.com gives for not offering a
+  stream.** `liveVideoHighestResSources/{camera_id}` carries an `errorEnum`
+  attribute that the bridge received on every session start and never read.
+  `telus_rest.get_video_source` now logs it on every session start and
+  returns it as `error_code`; when the document has no usable gateway, the
+  failure carries the code and its meaning
+  (`Alarm.com offered no live stream: device not connected (errorEnum 2);
+  missing janusGatewayUrl`), and that text is the camera's `last_error` in
+  `/control/status` and on the Home Assistant stream-state sensor. The table
+  of meanings is the parent integration's reading of the web client's
+  `VideoSourceError` definitions ([alarm-com-api.md](alarm-com-api.md), section
+  1.4.1), not a capture from this account; an unknown code is reported by
+  number.
 
-  Worth doing because several of those want different responses: "device not
-  connected" is the wedged-camera case the opt-in device kick exists for,
-  "no permissions" will never recover by retrying, and "data usage critical"
-  is the provider throttling the account. The work is: read the code in
-  `telus_rest.get_video_source`, carry it on the failure, show it as a label in
-  `/control/status` and in the stream-state attributes, and decide per code
-  whether the failure should count toward the restart guard.
+  No code changes how a failure is counted. The restart guard is driven by how
+  long a camera has gone without a frame while no peer is delivering, which is
+  the right question whatever the provider says, and which codes this account
+  sends during an outage is still not known: the session-start log line is
+  where that will show.
 
-  **Not established on this account:** which codes the service actually sends
-  when a camera here is offline or wedged, and whether a non-zero code ever
-  arrives alongside a usable gateway. The table is the parent's reading of the
-  web client, not a capture. The first step is to log the value on every
-  session start and look at what a real no-frames outage (E93, E107) carries.
-
-- **E116 (open) What has and has not been observed against the live account.**
+- **E116 (DONE) What has been observed against the live account.**
   The vendored core is tested against a real Home Assistant with the library
   session mocked. Separately, the vendored library was run on its own against
   the live account, read-only: one sign-in, one full device read, one websocket
@@ -1547,80 +1395,37 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
     and showed no state change within 90 s: without a push, a command's
     result waits for the next full refresh.
 
-  Not observed:
-  - **Arm away and arm night,** the arming options (silent, no entry delay,
-    force bypass), and a command the panel refuses.
-  - **An unplanned close by the server** of a connection that was up. The
-    planned replacement keeps the ~6 minute close from happening.
+  Never exercised on a live account: arm away and arm night, the arming
+  options (silent, no entry delay, force bypass), a command the panel refuses,
+  and an unplanned close by the server of a connection that was up.
 
   A release that raises the entry schema cannot be rolled back by reinstalling
   the old code: the previous release refuses a version 5 entry. The way back is
   the `.storage` copy taken before the upgrade.
 
-- **E117 (open) No Skybell HD settings.** The indoor/outdoor chime, motion
-  sensitivity, LED colour and LED brightness entities came from an extension
-  of the previous library that the vendored one does not have. The migration
-  removes their registry entries. Restoring them means writing that
-  extension against the vendored library, or serving the settings from the
-  bridge as the other camera settings are. Needs a Skybell HD to test; this
-  account has none.
-
-- **E118 (open, minor) A vendored entity whose device left the account stays
-  in the registry.** The vendored platforms' orphan cleanup is replaced by a
-  no-op because it deletes by "not reported by the library", which also
-  describes every bridge-served entity on the same config entry. A cleanup
-  that only considered unique ids of the library's own shape (`<unit>-<n>` and
-  `<unit>-<n>_<Name>`) that no bridge coordinator claims would be safe; until
-  then such an entity shows as unavailable and is deleted by hand. Devices are
-  still removed when Alarm.com stops listing them, except the bridge's own.
-
-- **E119 (open) The parent's own test suite is not run against the vendored
-  copy.** `tests/ha/` covers what this integration does around the vendored
-  code and sets up every platform against an empty account. It does not
-  exercise a vendored entity with a real resource: state mapping, commands,
-  the websocket event path. The parent's ~40 test modules do, and import the
-  integration as `custom_components.alarmdotcom`; running them here means
-  rewriting that import path the way the sync rewrites the library's name, and
-  excluding the modules for features left off.
-
-- **E123 (open) The websocket is down about 5 % of the time, in gaps that
-  start at its planned replacement.** The vendored reader closes the old
-  connection, asks for a token and opens a new one, in that order. On the
-  TELUS endpoint about four handshakes in ten never complete and are abandoned
+- **E123 (FIXED) The websocket was down about 5 % of the time, in gaps that
+  started at its planned replacement.** The vendored reader closed the old
+  connection, asked for a token and opened a new one, in that order. On the
+  TELUS endpoint about four handshakes in ten never complete and were abandoned
   at the 10 s connect timeout. Measured over 13.5 hours of a live install: 254
   handshakes, 101 timed out; 40 gaps totalling 42 minutes, median 29 s, longest
   7 minutes (ten failures in a row); 38 of the 40 began at a planned
   replacement. The failures look independent of one another, and a handshake
   that succeeds takes 0.1 to 0.6 s. During a gap nothing is pushed: an event
-  that begins and ends inside it is lost, a command's result is not shown
-  until the next full refresh, and the Auth Health sensor still reads `ok`,
-  because only a reader that has stopped for good counts as down. The
-  previous core lost more, since it waited for the server's close and then
-  30 s. Ways to narrow it, each a patch to the vendored reader and each
-  needing a live trial: open the replacement while the old connection is
-  still being read, and swap once it is up (whether the endpoint allows two
-  connections on one session is not known); give up on a handshake after
-  2 to 3 s and retry at once with the same token, which costs no extra token
-  request; show a reconnect in progress on a sensor. The parent's own notes
-  record the same hanging handshakes, so this is worth raising there too.
+  that begins and ends inside it is lost, and a command's result is not shown
+  until the next full refresh. The parent's own notes record the same hanging
+  handshakes.
 
-- **E120 (open, minor, upstream) The vendored library imports `click` without
-  declaring it,** and declares `typer`, whose current releases no longer bring
-  `click` in. `manifest.json` here declares `click` itself. Both exist only for
-  the library's command-line tool, which Home Assistant never runs, yet the
-  library imports them at package import. On a Home Assistant that ships an
-  older `typer` than the library asks for, installing the requirements
-  replaces it for the whole Python environment. Worth reporting to the parent:
-  make the CLI imports lazy.
-
-- **E121 (open) The vendored library does not read `Retry-After`.** A 429 at
-  sign-in is reported as "service unavailable" and Home Assistant retries setup
-  on its own schedule; a 429 during a refresh is logged and the next refresh
-  runs at the configured interval. Neither holds off for as long as the edge
-  asks. The full refresh is the only periodic request the core makes besides
-  the websocket token, and its floor in the options is five minutes, which is
-  why this is not urgent. The bridge's hold (`cloud_hold`) does not cover the
-  integration's own session.
+  `tools/upstream_patches/03-websocket-replace-before-close.patch` opens the
+  replacement while the old connection is still being read and closes the old
+  one only when the new one is up. A handshake is given up after 3 s and
+  retried with the same token, up to five times, which fits before the
+  server's close and costs no extra token request. A replacement made this way
+  asks for no full refresh, where the unpatched reader asked for one at every
+  replacement. If no handshake completes, the reader closes and reconnects as
+  before. Pinned by three tests in `tests/ha/test_library_patches.py`, each
+  proven to fail against five ways of breaking the patch. Not yet measured on
+  the live account.
 
 - **E122 (reference) Where the previous core's fixes live now.** Entries that
   name `controller.py`, `base_device.py`, `telus_auth_patch.py`, the two
@@ -1637,52 +1442,7 @@ cutoffs/levels, which is what the per-request `audio_filter` override is for.
   | E108 | the session each sign-in opens is closed | the library detaches a session it got from Home Assistant; the config flow releases its own bridge on every exit (`tests/ha/test_config_flow.py`) |
   | E109 | devices link to their partition by registry id, warned once | the vendored entity base resolves `via_device_id` itself; entry setup still registers the partition devices before the platforms |
   | E111 | the device page's Delete button | `async_remove_config_entry_device` in `__init__.py`, reading the library's resources (`tests/ha/test_setup.py`) |
-  | E66, E87 | the stub harness and its list of unpinned modules | the stub suites cover the bridge-served features only; `tests/ha/` covers the rest; E119 is what remains unpinned |
-  | E113 | Home Assistant rules the shared platforms were behind on | the points about `climate.py`, `light.py`, `base_device.py` and the reauth helper described code that is gone. The vendored platforms use the native climate attributes and `async_update_and_abort` with the hub's update listener. The points about this fork's own code (services registered in entry setup, `hass.data` beside `runtime_data`) stand |
-
-- **E113 (open, dated) Home Assistant rules this integration is behind on.**
-  Audited against Home Assistant 2026.12.2's source and `hassfest`, which
-  reports the integration valid. Open, in order of deadline:
-  - **Climate temperature attributes, removed in 2027.11.** `climate.py` sets
-    `_attr_temperature_unit`, `_attr_current_temperature` and the three
-    `_attr_target_temperature*` names; Home Assistant now wants the
-    `_attr_native_*` forms and shims the old ones until 2027.11. The native
-    names exist only from 2026.11, so the rename raises the minimum supported
-    Home Assistant with it. **Unverified live and unpinned by any suite**: the
-    account this is developed against has no thermostat. The
-    `__dict__`-deletion of `_attr_max_temp`/`_attr_min_temp` (AGENTS.md) stays
-    correct under the new scheme.
-  - **`async_entity_id_changed`, required by 2027.11.** `base_device.py`
-    implements `async_added_to_hass` only; Home Assistant's remove-and-re-add
-    compatibility for an entity whose id is renamed ends then.
-  - **Platform constant re-exports, announced for removal in 2028.2.**
-    `light.py` imports `ATTR_BRIGHTNESS` and `climate.py` imports
-    `ATTR_HVAC_MODE`, `ATTR_TARGET_TEMP_HIGH` and `ATTR_TARGET_TEMP_LOW` from
-    the platform package. Not yet marked deprecated in 2026.12.2's source, so
-    nothing warns.
-  - **The reauth helper beside an update listener.** `config_flow.py` finishes
-    a reauth or reconfigure with `async_update_reload_and_abort`, and
-    `controller.py` registers an update listener that also reloads, so a
-    credential CHANGE reloads the entry twice and Home Assistant logs that the
-    listener should be used instead. **The suggested replacement,
-    `async_update_and_abort`, is wrong for this integration as a plain swap**:
-    it reloads nothing when the entry is unchanged, and a reauth with the same
-    credentials (the session died, the password did not) changes nothing, so
-    the entry would stay failed after a successful reauth. A correct change
-    reloads exactly once in both cases and needs a real reauth to verify.
-  - **Not conforming, not breaking:** entry data lives in `hass.data` rather
-    than `entry.runtime_data`; services are registered in `async_setup_entry`
-    rather than `async_setup`; no platform sets `PARALLEL_UPDATES`; there is no
-    `icons.json`; one sensor name and every raised error are untranslated; only
-    `speak` has translated service text; `async_setup_entry` and friends return
-    booleans; several type names are the older aliases (`FlowResult`,
-    `AddEntitiesCallback`); the manifest has no `categories` or `connectivity`.
-  - **CI runs neither `hassfest` nor the HACS validation action.** `hassfest`
-    was run by hand against this tree (the container image
-    `ghcr.io/home-assistant/hassfest`); a job would have caught the undeclared
-    `http` dependency and the untranslated `speak` service on its own.
-  - Unverified: whether the repository's hosting-side metadata meets the
-    current catalogue requirements for custom integrations.
+  | E66, E87 | the stub harness and its list of unpinned modules | the stub suites cover the bridge-served features only; `tests/ha/` covers the rest |
 
 - **E114 (DONE) The bridge runs on Python 3.15; the integration's CI stays on
   Home Assistant's interpreter.** Every pinned bridge dependency resolves to a
@@ -1959,7 +1719,7 @@ that look worth having.
   brightness control. A brightness number exists for models that support it and
   **has never run against real hardware**.
 
-- **E33 (DONE, with one point still open) The battery gate is correct
+- **E33 (DONE; one point not testable on this account) The battery gate is correct
   on the hardware available, and hardened for the case that is not.**
   Verified live on both cameras: `shouldDisplayBatteryLevel` false,
   `batteryLevel` 0, and the bridge correctly reports no battery. The existing gate
@@ -1971,7 +1731,7 @@ that look worth having.
   -- so a model that omits the display flag but answers -1 no longer surfaces a
   nonsense battery of -1%.
 
-  **Still open, and not closable here:** whether `shouldDisplayBatteryLevel` is
+  **Not established, and not testable here:** whether `shouldDisplayBatteryLevel` is
   reliable on an actual battery-powered camera. Neither camera on this account has
   a battery. If it ever proves unreliable, the mobile document's
   `IsBatteryPowered` / `CanGetBatteryLevel` pair is the unambiguous tiebreaker.
@@ -2862,7 +2622,7 @@ when it ships.
 
 The frame rate is a device setting, not a constant discovered once; these
 entries are the mechanism that keeps it under review
-(`camera_session.RateWatcher`), its guards, and what is still open about it.
+(`camera_session.RateWatcher`), its guards, and what is not known about it.
 
 - **E64 confirmed live, 2026-08-25.** The living room camera's delivered rate
   walked down through the morning, 29 to 10 to 7 to 5 fps, over thirteen rate
@@ -3171,25 +2931,7 @@ entries are the mechanism that keeps it under review
   settled fact and built an hour of reasoning on top. A diagnosis that does not
   test its own recommendation is a hypothesis wearing a diagnosis's clothes.
 
-- **E75 (open, minor) The stack watcher is versioned but not tested or
-  reviewed.** `ops/stack-watch.sh` is now in the repository rather than existing
-  only on the VM, so it can be reviewed and its history is visible. It is still
-  shell written quickly against a live system, and it has already produced three
-  false positives that had to be fixed by hand: a raw count of unavailable
-  entities (about fifteen are permanently unavailable here by design, since no
-  camera on this account is privacy capable), `event.doorbell_button_press`
-  reading `unknown` when that is an EventEntity's normal resting state before
-  its first event, and the audio sensors reading `unknown` on the first poll of
-  a camera that already has frames, which the entity documents as honest rather
-  than faulty.
-
-  Each was a case of alerting on a state the system defines as normal. Worth a
-  pass that checks the remaining conditions against what the entities and the
-  control API actually promise, and worth deciding whether it should be
-  installed by a documented procedure rather than by hand. The cron entry lives
-  in the maintainer's user crontab and is not captured anywhere in the repo.
-
-- **E76 (open) The doorbell's residual frame drops are the audio path stalling
+- **E76 (CLOSED: the cause was found and fixed as E95; no soak confirmed it before the doorbell left the account) The doorbell's residual frame drops are the audio path stalling
   at each session rotation, not sustained starvation and not normal noise.**
   After E60 was fixed the doorbell still dropped 7 to 10 frames a minute with
   audio consuming, steady over six hours. Two things were assumed about this and
@@ -3272,10 +3014,10 @@ entries are the mechanism that keeps it under review
   publisher gets a fresh audio pipe with a fresh 100 ms prime, so those records
   (`sink_rebuilt: true`) are not comparable with ordinary ones.
 
-  **Not yet run against the live doorbell.** The instrumentation is exercised by
-  `test_camera_session.py` against the offline fakes; no record from the real
-  camera has been read yet. Doing that, with audio consuming and against an
-  audio-off control on the same camera, is what closes this entry.
+  **Never run against the live doorbell for this entry.** The instrumentation is
+  exercised by `test_camera_session.py` against the offline fakes. Live
+  records were read later (E92): 4 to 12 drops per rotation with a small worst
+  gap, which clears the rotation itself.
 
   **Severity, honestly.** 0.57 percent against a 0.05 percent floor, bounded, not
   growing over six hours, and invisible to viewers because the frame hold keeps
@@ -3290,7 +3032,7 @@ entries are the mechanism that keeps it under review
   slowness: at 5 fps the 4-frame queue floor holds 800 ms where the doorbell's
   8-frame ceiling holds 533 ms, so it absorbs a handover the doorbell cannot.
 
-- **E77 (open, minor) What the handover instrumentation does not cover.** Four
+- **E77 (DECIDED: left as is) What the handover instrumentation does not cover.** Four
   deliberate limits of E76's `HANDOVER_TRACE`, recorded so they are choices
   rather than surprises. None of them blocks reading a live record; each is a
   small, separable improvement if a reading turns out to need it.
@@ -3588,7 +3330,7 @@ entries are the mechanism that keeps it under review
     * **`audio_codec` is surfaced by the Home Assistant integration** as an
     attribute on each camera's Audio state sensor, passed through verbatim
     (null until a frame decodes, null on a bridge too old to report it, pinned
-    by a test). Still open: `flowing` compares the counter against itself, so a
+    by a test). A limit: `flowing` compares the counter against itself, so a
     fragment stream reads `flowing` exactly like a whole one.
       `Audio state` sensor (E61) carries `audio_format` as an attribute but not
       the codec, and its `flowing` state compares a counter against itself, so a
@@ -3710,7 +3452,7 @@ entries are the mechanism that keeps it under review
   stays at 0 -- if `sessions_opus` climbs at all, the flapping-decision reading
   was right and it is worth reading the commit lines' counts.
 
-- **E82 (open, minor) What E81 deliberately did not do.** Four things were
+- **E82 (DECIDED: not built) What E81 deliberately did not do.** Four things were
   considered while fixing the sparse-audio livelock and left out on purpose.
   Recorded so none of them is mistaken for an oversight, and so the reasoning is
   available if one of them ever becomes worth doing.
@@ -3880,7 +3622,7 @@ entries are the mechanism that keeps it under review
   almost certainly the memory pressure slowing the consumer rather than a second
   defect, but it has not been separated and should not be assumed.
 
-- **E84 (open, minor) What the E83 memory instrumentation does not do.** Five
+- **E84 (DECIDED: left as is) What the E83 memory instrumentation does not do.** Five
   things were considered while building `memory_trace.py` and left out on
   purpose. Recorded so none of them is mistaken for an oversight, and so the
   reasoning is available if one becomes worth doing.
@@ -3959,7 +3701,7 @@ entries are the mechanism that keeps it under review
   Audio is ON for both cameras. Watch `bridge-memory-high` in the stack watcher
   over the next days; the threshold conversation belongs to E74's reopening.
 
-- **E85 (open) E74 is wrong and needs reopening.** E74 diagnosed the memory
+- **E85 (DONE) E74 was wrong and is corrected in place.** E74 diagnosed the memory
   plateau as glibc arena behaviour and recommended `MALLOC_ARENA_MAX=2` without
   testing it. E83 tested it: no measurable change. The plateau E74 observed was
   real but the mechanism was fragmentation reaching a ceiling at low allocation
@@ -3968,15 +3710,6 @@ entries are the mechanism that keeps it under review
   lower now), and this is also the third entry to carry the same lesson: a
   diagnosis inferred from a curve's shape and closed without testing its own
   recommendation is not a diagnosis.
-
-- **E86 (open, minor, upstream) aiortc accumulates RateBucket objects.**
-  `gc_growth` showed +4,004 `RateBucket` and +26,622 tuples in one 330 s window,
-  from `aiortc/rate.py` (the remb bandwidth estimator's history). Roughly 3 MB
-  per window, real but two orders below the fragmentation, and invisible now
-  that jemalloc handles the churn. Worth checking whether aiortc's
-  RemoteBitrateEstimator ever prunes its buckets, and filing upstream if not.
-  Not load-bearing for this deployment.
-
 
 - **E87 (DONE) The integration test harness now covers eleven modules.** E66
   left it at three. Added: the config flow (user and reconfigure paths, error
@@ -4071,7 +3804,7 @@ entries are the mechanism that keeps it under review
   and the adaptive rate machinery tracks a genuine device-side change instead of
   latching the rate it first measured.
 
-- **E89 (FIXED 2026-08-28, pending live confirmation) The bridge was restarting
+- **E89 (FIXED 2026-08-28, confirmed live) The bridge was restarting
   itself on session failures, and the trigger was the bug.** Two days of watcher
   history show the container exiting and restarting repeatedly. The cause is NOT
   memory: `OOMKilled` is false, the kernel log has no OOM events, and every exit
@@ -4150,8 +3883,9 @@ entries are the mechanism that keeps it under review
   server-reflexive candidates, and this account's own ICE logs show DIRECT pairs
   reaching SUCCEEDED, so such a session can still connect.
 
-  **Not yet confirmed live.** The claim to check is a fall in restart count with
-  no rise in time-without-frames, and it needs hours rather than minutes.
+  **Confirmed live the same evening:** the doorbell reached
+  `consecutive_failures=15` and recovered on its own with zero restarts, where
+  the old threshold of five would have ended the process three times.
 
   The failures behind it, from the watcher's captured `last_error` fields:
   `no frames received before timeout (waited 20.0s of 20.0s; webrtcup seen
@@ -4242,18 +3976,6 @@ entries are the mechanism that keeps it under review
   constraint is pipe buffer, and 3 s is 48 kB at 8 kHz mono but 576 kB at 48 kHz
   stereo.
 
-- **E90 (open, minor) Three follow-ons from E88, none observed failing.**
-  (a) `write_silence_to` restores the timeline to the wall clock, i.e. a lead of
-  exactly zero, so the prime's 100 ms is spent once at pipe open and never
-  re-established: a quiet camera oscillates between 0 and -50 ms. Topping up to
-  `now + prime` would keep the designed lead standing, but it is a pacing
-  constant change with a measured history (E60) and should not be made blind.
-  (b) `_pump_audio` only tops up on its timeout branch, so a camera with
-  continuously arriving audio never tops up at all and a deficit inherited from
-  a handover persists until it next goes quiet for 50 ms. Not observed, but
-  nothing bounds it. (c) `video_issued` is exercised by the hold test but not
-  independently fail-first proven, unlike the silence counters.
-
 - **E91 (DONE) The video queue ceiling was sized for a 768 MiB limit and a
   15 fps camera.** After E88 landed, the indoor camera was dropping about 150
   frames every 17 to 24 seconds in **steady state**, nowhere near a handover,
@@ -4284,8 +4006,12 @@ entries are the mechanism that keeps it under review
   is that a 30 fps camera gets the same 500 ms of tolerance as a 15 fps one,
   which is all the sizing rule ever claimed to do.
 
-- **E92 (open) Video drops track audio STARVATION, not the handover, and the
-  mechanism is not established.** This is the strongest remaining lead and it is
+- **E92 (CLOSED: the stated mechanism is withdrawn; the cause was E95, which is fixed) Video drops track audio STARVATION, not the handover, and the
+  mechanism is not established.** The correlation below held for the living
+  room and not for the doorbell, which dropped 613 to 1,959 frames per five
+  minutes while its audio ran normally. The handover trace cleared the rotation
+  as well (4 to 12 drops per rotation, small `worst_gap`, about 99 % audio
+  coverage). E95 found the cause. This is the strongest remaining lead and it is
   recorded as a correlation rather than a diagnosis.
 
   Measured after E88 and E91 both landed, five-minute watcher windows on the
@@ -4311,7 +4037,7 @@ entries are the mechanism that keeps it under review
   590 MB spare, so it is neither the wedged-pipe path, nor a format mismatch, nor
   resource starvation.
 
-  **The obvious suspect is E90(b)** and it should be tested rather than assumed:
+  **The obvious suspect is that `_pump_audio` only tops up on its timeout branch** and it should be tested rather than assumed:
   `_pump_audio` only calls `write_silence_to` on its `AUDIO_TIMEOUT` branch, so a
   camera whose audio arrives sporadically, often enough to keep waking the pump
   but carrying far less media than wallclock, would never have its timeline

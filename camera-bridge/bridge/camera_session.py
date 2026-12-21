@@ -11,6 +11,7 @@ from . import restart_guard
 from .janus_client import AUDIO_TIMEOUT, JanusCameraSession
 from .ffmpeg_sink import FfmpegSink
 from .telus_auth import RateLimited
+from .telus_rest import VideoSourceUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -1684,15 +1685,23 @@ async def run_camera_forever(telus, camera: dict, get_video_source, status: dict
                         # the last success. A rate-limited failure is excluded
                         # for the same reason it is excluded from the count.
                         failing_since = time.monotonic()
+                declined = isinstance(exc, VideoSourceUnavailable)
                 _update_status(state="reconnecting", consecutive_failures=consecutive_failures,
-                               last_error=repr(exc))
+                               last_error=str(exc) if declined else repr(exc))
                 # For a RateLimited failure the actual sleep is the server's own
                 # Retry-After (logged with the cause and delay just below), not
                 # this loop's fixed backoff -- claiming "reconnecting in 2s" and
                 # then sleeping 100+s put two contradictory delays in the log
                 # for one event. Message text only; the handling is unchanged.
-                log.exception("%s: camera session failed%s", camera["id"],
-                              "" if rate_limited else f", reconnecting in {backoff}s")
+                if declined:
+                    # The provider declining is not a fault here and has no
+                    # traceback worth reading. Said once per run, with the
+                    # provider's own reason; the retries after it are quiet.
+                    (log.warning if consecutive_failures == 1 else log.debug)(
+                        "%s: %s; retrying in %ss", camera["id"], exc, backoff)
+                else:
+                    log.exception("%s: camera session failed%s", camera["id"],
+                                  "" if rate_limited else f", reconnecting in {backoff}s")
                 wedged_for = (None if failing_since is None
                               else time.monotonic() - failing_since)
                 # The device-side fault (backlog E103): this camera negotiates
